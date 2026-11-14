@@ -3,8 +3,10 @@ package realtime
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // openAI is OpenAI's Realtime API as released (its session.update is that version's), and xAI's, which
@@ -17,6 +19,9 @@ type openAI struct {
 	// transcribe is the model that writes down what was heard: OpenAI's own. xAI is sent none, and
 	// writes it down by itself.
 	transcribe string
+	// flatTurns is xAI's place for turn_detection: at the top of the session, not under audio.input,
+	// where xAI reads nothing (it answered null there).
+	flatTurns bool
 }
 
 const openAIRate = 24000
@@ -60,29 +65,43 @@ func (o openAI) setup(c Config) []any {
 		}
 		tools = append(tools, map[string]any{"type": "function", "name": f.Name, "description": f.Description, "parameters": params})
 	}
+	var turns any // nil: the device says when somebody has finished
+	if c.ServerTurns {
+		td := map[string]any{"type": "server_vad"}
+		if c.Silence > 0 {
+			td["silence_duration_ms"] = c.Silence.Milliseconds()
+		}
+		if c.Threshold > 0 {
+			td["threshold"] = c.Threshold
+		}
+		td["prefix_padding_ms"] = 300
+		turns = td
+	}
 	input := map[string]any{
 		"format":         map[string]any{"type": "audio/pcm", "rate": openAIRate},
-		"turn_detection": nil, // the device says when somebody has finished
+		"turn_detection": turns,
 	}
 	if o.transcribe != "" {
 		input["transcription"] = map[string]any{"model": o.transcribe}
 	}
-	return []any{map[string]any{
-		"type": "session.update",
-		"session": map[string]any{
-			"type":         "realtime",
-			"instructions": c.Instructions,
-			"audio": map[string]any{
-				"input": input,
-				"output": map[string]any{
-					"format": map[string]any{"type": "audio/pcm", "rate": openAIRate},
-					"voice":  voice,
-				},
+	session := map[string]any{
+		"type":         "realtime",
+		"instructions": c.Instructions,
+		"audio": map[string]any{
+			"input": input,
+			"output": map[string]any{
+				"format": map[string]any{"type": "audio/pcm", "rate": openAIRate},
+				"voice":  voice,
 			},
-			"tools":       tools,
-			"tool_choice": "auto",
 		},
-	}}
+		"tools":       tools,
+		"tool_choice": "auto",
+	}
+	if o.flatTurns {
+		session["turn_detection"] = turns
+		session["voice"] = voice
+	}
+	return []any{map[string]any{"type": "session.update", "session": session}}
 }
 
 func (o openAI) audio(pcm16k []int16) any {
@@ -105,6 +124,10 @@ func (o openAI) toolResult(callID, name, output string) []any {
 // goOn asks for the next response: one, after all of a response's calls are answered, since a second
 // while one is going is refused.
 func (o openAI) goOn() []any { return []any{map[string]any{"type": "response.create"}} }
+
+func (o openAI) cancel() []any { return []any{map[string]any{"type": "response.cancel"}} }
+
+func (o openAI) clearInput() []any { return []any{map[string]any{"type": "input_audio_buffer.clear"}} }
 
 func (o openAI) ready([]byte) bool { return true }
 func (o openAI) readyFirst() bool  { return true }
@@ -146,7 +169,20 @@ func (o openAI) read(msg []byte, emit func(Event)) {
 	if json.Unmarshal(msg, &m) != nil {
 		return
 	}
+	// Every event but the streamed pieces is logged by its type, to see where a turn stops.
 	switch m.Type {
+	case "response.output_audio.delta", "response.audio.delta", "response.output_audio_transcript.delta",
+		"response.audio_transcript.delta", "ping":
+	default:
+		slog.Info("realtime: event", "type", m.Type, "status", m.Response.Status, "code", m.Error.Code, "msg", m.Error.Message)
+	}
+	switch m.Type {
+	case "input_audio_buffer.speech_started":
+		emit(Event{Kind: SpeechStarted})
+	case "input_audio_buffer.speech_stopped":
+		emit(Event{Kind: SpeechStopped})
+	case "response.created":
+		emit(Event{Kind: Responding})
 	case "response.output_audio.delta", "response.audio.delta":
 		if pcm := pcmFrom(m.Delta); len(pcm) > 0 {
 			emit(Event{Kind: Audio, PCM: pcm, Rate: openAIRate})
@@ -193,6 +229,11 @@ func (o openAI) read(msg []byte, emit func(Event)) {
 			return
 		}
 		if nonFatal[m.Error.Code] {
+			return
+		}
+		// A cancel that found nothing to cancel: xAI stops an answer by itself when it hears somebody start
+		// talking (its own speech detection), and says so with this, under a general code.
+		if strings.Contains(m.Error.Message, "no active response") {
 			return
 		}
 		emit(Event{Kind: Failed, Err: errors.New("realtime: " + m.Error.Message)})

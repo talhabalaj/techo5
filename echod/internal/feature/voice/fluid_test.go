@@ -1,0 +1,207 @@
+package voice
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/realtime"
+	esphome "github.com/ygelfand/go-esphome-device"
+)
+
+// A fluid session asks the provider to take turns, never sends the end of speech itself, passes on when
+// speech starts and stops, and drops what is left of an answer it canceled until the next one begins.
+func TestFluidSession(t *testing.T) {
+	g := newRTRig(t)
+	_ = config.Set().Realtime().SetClassic(false)
+	var dialed realtime.Config
+	plain := g.r.dial
+	g.r.dial = func(ctx context.Context, c realtime.Config) (rtSession, error) {
+		dialed = c
+		return plain(ctx, c)
+	}
+	_ = g.r.Start("")
+	s := g.waitDial(t)
+	if !dialed.ServerTurns || dialed.Silence != fluidSilence || dialed.Threshold != fluidThreshold {
+		t.Fatalf("dialed %+v, want the provider taking turns", dialed)
+	}
+	_ = g.r.Audio(frame(160))
+	_ = g.r.End()
+	time.Sleep(20 * time.Millisecond)
+	s.mu.Lock()
+	ended := s.ended
+	s.mu.Unlock()
+	if ended != 0 {
+		t.Fatalf("the device asked for the answer %d times; the provider decides", ended)
+	}
+
+	s.events <- realtime.Event{Kind: realtime.SpeechStarted}
+	s.events <- realtime.Event{Kind: realtime.SpeechStopped}
+	g.waitPosted(t, evUserDone)
+
+	// An answer talked over: the rest of its audio, and its end, go nowhere.
+	s.events <- realtime.Event{Kind: realtime.Responding}
+	s.events <- realtime.Event{Kind: realtime.Audio, PCM: []int16{1, 2}, Rate: 24000}
+	g.waitPosted(t, evStreamAudio)
+	g.r.CancelReply()
+	s.events <- realtime.Event{Kind: realtime.Audio, PCM: []int16{3, 4}, Rate: 24000}
+	s.events <- realtime.Event{Kind: realtime.Said, Text: "half an ans"}
+	s.events <- realtime.Event{Kind: realtime.Interrupt}
+	// The next answer is heard whole.
+	s.events <- realtime.Event{Kind: realtime.Responding}
+	s.events <- realtime.Event{Kind: realtime.Audio, PCM: []int16{5, 6}, Rate: 24000}
+	s.events <- realtime.Event{Kind: realtime.Said, Text: "The whole answer."}
+	s.events <- realtime.Event{Kind: realtime.Done}
+	evs := g.waitPosted(t, evRunEnd)
+	var audio, runEnds int
+	var said []string
+	for _, e := range evs {
+		switch e.kind {
+		case evStreamAudio:
+			audio++
+		case evRunEnd:
+			runEnds++
+		case evReplyText:
+			said = append(said, e.text)
+		}
+	}
+	if audio != 2 || runEnds != 1 || len(said) != 1 || said[0] != "The whole answer." {
+		t.Fatalf("audio %d, ends %d, said %q: the canceled answer leaked", audio, runEnds, said)
+	}
+	// The answer's echo is dropped at the provider once it has played.
+	g.r.ClearInput()
+	waitUntilT(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.cleared == 1 })
+}
+
+// fluidTurn is a conversation listening in a fluid realtime turn, its backend with no session behind it.
+func fluidTurn(t *testing.T) *conversation {
+	t.Helper()
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	c := newConversation(&esphome.VoiceSatellite{})
+	c.claim = c.leds.Claim(led.PriorityTurn)
+	rt := newRealtime(func(event) {})
+	rt.fluid = true
+	c.be = rt
+	t.Cleanup(func() {
+		c.handle(event{kind: evCancel})
+		c.claim.Release()
+	})
+	c.enter(phaseListening)
+	return c
+}
+
+// The phases go round in one turn: they stop and it thinks, its answer plays, talking over it stops it,
+// an answer with nothing to say leaves it listening, and silence after that ends it.
+func TestFluidConversation(t *testing.T) {
+	c := fluidTurn(t)
+	step := func(kind eventKind, want phase) {
+		t.Helper()
+		c.handle(event{kind: kind, audio: make([]byte, 64)})
+		if c.phase != want {
+			t.Fatalf("after event %d: %s, want %s", kind, c.phase, want)
+		}
+	}
+	step(evUserSpeech, phaseListening)
+	step(evUserDone, phaseThinking)
+	// No thinking sound with the microphone open: the provider hears it as somebody talking.
+	if c.thinkStop != nil {
+		t.Fatal("thinking sound in a fluid conversation")
+	}
+	step(evStreamAudio, phaseReplying)
+	// Speech as the answer starts is its own echo.
+	step(evUserSpeech, phaseReplying)
+	c.replyAt = time.Now().Add(-time.Second)
+	step(evUserSpeech, phaseListening)
+	step(evUserDone, phaseThinking)
+	step(evRunEnd, phaseListening)
+	// Still talking at the limit is not cut off.
+	step(evUserSpeech, phaseListening)
+	step(evTimeout, phaseListening)
+	step(evUserDone, phaseThinking)
+	step(evRunEnd, phaseListening)
+	step(evTimeout, phaseIdle)
+}
+
+// Talking that never pauses, through every limit, is the room: a song, not a person.
+func TestFluidEndsOnEndlessTalk(t *testing.T) {
+	c := fluidTurn(t)
+	c.handle(event{kind: evUserSpeech})
+	for i := 1; i < talkingLimits; i++ {
+		c.handle(event{kind: evTimeout})
+		if c.phase != phaseListening {
+			t.Fatalf("ended after %d limits", i)
+		}
+	}
+	c.handle(event{kind: evTimeout})
+	if c.phase != phaseIdle {
+		t.Fatalf("still %s after %d limits of unbroken talk", c.phase, talkingLimits)
+	}
+}
+
+// The device's own detector does not end a fluid turn.
+func TestFluidDeviceDoesNotEnd(t *testing.T) {
+	rt := newRealtime(func(event) {})
+	rt.fluid = true
+	if deviceEnds(rt, false) {
+		t.Fatal("the device ends a fluid turn")
+	}
+	rt.fluid = false
+	if !deviceEnds(rt, false) {
+		t.Fatal("the device does not end a classic one")
+	}
+}
+
+// Nothing begun answering what was heard (a cough, a beep, the room) is not waited on to the slot's limit:
+// it listens on, and silence after that ends it.
+func TestFluidNoAnswerListensOn(t *testing.T) {
+	c := fluidTurn(t)
+	c.handle(event{kind: evUserSpeech})
+	c.handle(event{kind: evUserDone})
+	if c.phase != phaseThinking {
+		t.Fatalf("%s, want thinking", c.phase)
+	}
+	c.handle(event{kind: evTimeout})
+	if c.phase != phaseListening {
+		t.Fatalf("no answer begun: %s, want listening", c.phase)
+	}
+	c.handle(event{kind: evTimeout})
+	if c.phase != phaseIdle {
+		t.Fatalf("silence after: %s, want idle", c.phase)
+	}
+}
+
+// An answer begun is waited on, past the short wait for one to begin.
+func TestFluidAnswerBegunIsWaitedOn(t *testing.T) {
+	c := fluidTurn(t)
+	c.handle(event{kind: evUserSpeech})
+	c.handle(event{kind: evUserDone})
+	c.handle(event{kind: evResponding})
+	if !c.answering || c.phase != phaseThinking {
+		t.Fatalf("answering=%v phase=%s", c.answering, c.phase)
+	}
+}
+
+// The model hanging up ends the conversation: at once when nothing is being said, after the reply when
+// one is.
+func TestFluidHangUp(t *testing.T) {
+	c := fluidTurn(t)
+	c.handle(event{kind: evHangUp})
+	if c.phase != phaseIdle {
+		t.Fatalf("hang up while listening: %s, want idle", c.phase)
+	}
+
+	c = fluidTurn(t)
+	c.handle(event{kind: evUserSpeech})
+	c.handle(event{kind: evUserDone})
+	c.handle(event{kind: evStreamAudio, audio: make([]byte, 64)})
+	if c.phase != phaseReplying {
+		t.Fatalf("%s, want replying", c.phase)
+	}
+	c.handle(event{kind: evHangUp})
+	if c.phase != phaseReplying || !c.closing {
+		t.Fatalf("hang up mid-reply: phase=%s closing=%v, want it to finish the reply first", c.phase, c.closing)
+	}
+}

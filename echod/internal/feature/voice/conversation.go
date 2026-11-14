@@ -106,6 +106,10 @@ const (
 	evAnnouncing                   // an announcement that asks for an answer is being said (event.text)
 	evAnnounced                    // and was cut off, so no answer follows
 	evScored                       // the peak a wake word reached (event.slot, event.peak)
+	evUserSpeech                   // fluid realtime voice: the provider hears somebody start speaking
+	evUserDone                     // ... and stop, and answers by itself
+	evResponding                   // fluid realtime voice: the provider has begun an answer
+	evHangUp                       // fluid realtime voice: the model called end_conversation
 )
 
 type event struct {
@@ -152,7 +156,18 @@ type event struct {
 // being written and an event that does not fit the phase is dropped by the transition rather than by
 // a guard flag.
 type conversation struct {
-	vs *esphome.VoiceSatellite
+	// thinkStop ends the thinking sound (thinking.go); nil while none is going.
+	thinkStop chan struct{}
+	// replyAt is when the reply being spoken began, so talking over its very start (its own echo, as
+	// often as not) does not stop it (fluid.go).
+	replyAt time.Time
+	// talking is the provider having heard somebody start and not yet stop, and talkLimits how many
+	// listening limits that has run through (fluid.go).
+	talking    bool
+	talkLimits int
+	// answering is the provider having begun an answer since the turn last went to thinking (fluid.go).
+	answering bool
+	vs        *esphome.VoiceSatellite
 
 	// ha and direct are the two backends a turn can run against, and be the one the open turn is
 	// running against (backend.go). be is chosen as a turn opens and is only the loop's to change.
@@ -535,6 +550,9 @@ func (c *conversation) dropQuestion() {
 }
 
 func (c *conversation) turnEvent(e event) {
+	if c.fluidEvent(e) {
+		return
+	}
 	switch e.kind {
 	case evScored:
 		c.scored(e.slot, e.peak, e.at)
@@ -668,7 +686,7 @@ func (c *conversation) turnEvent(e event) {
 		c.shown.Reply = e.text
 		replyArrived(time.Now(), e.spoken)
 		Changed.Emit(c.shown)
-		if c.phase == phaseListening {
+		if c.phase == phaseListening && !c.fluid() {
 			c.think()
 		}
 		c.player.Sounding(true)
@@ -1149,9 +1167,12 @@ func (c *conversation) followsReply(slot int) bool {
 // too, or a follow-up would run to its limit and be dropped as nothing said; for Home Assistant, only
 // after a wake word and with End of speech on the device on.
 func deviceEnds(be backend, followUp bool) bool {
-	switch be.(type) {
-	case *direct, *rtBackend:
+	switch b := be.(type) {
+	case *direct:
 		return true
+	case *rtBackend:
+		// A fluid session's provider decides; the device's detector only logs.
+		return !b.isFluid()
 	}
 	return !followUp && !config.Get().Microphone.PipelineEnds
 }
@@ -1159,7 +1180,10 @@ func deviceEnds(be backend, followUp bool) bool {
 // think stops sending audio. The same animation turned around says the device has stopped listening
 // and is waiting on an answer, which is a different thing to be doing and looks like one.
 func (c *conversation) think() {
-	c.stopStreaming()
+	// A fluid conversation keeps the microphone open throughout: the provider is listening for more.
+	if !c.fluid() {
+		c.stopStreaming()
+	}
 	c.enter(phaseThinking)
 	c.arm(wakeword.MaxThink(c.slot))
 	if !config.Quiet() {
@@ -1167,6 +1191,10 @@ func (c *conversation) think() {
 	}
 
 	c.showPhase(wakeword.ThinkingEffect(c.slot))
+	// With the microphone open (fluid) the pulse is heard as somebody talking and keeps the turn alive.
+	if !c.fluid() {
+		c.startThinkingSound()
+	}
 }
 
 // speak moves to playing the reply. url is empty when it is arriving over the API instead.
@@ -1181,7 +1209,10 @@ func (c *conversation) speak(url string) { c.speakReply(url, false) }
 func (c *conversation) speakEarly(url string) { c.speakReply(url, true) }
 
 func (c *conversation) speakReply(url string, early bool) {
-	c.stopStreaming()
+	if !c.fluid() {
+		c.stopStreaming()
+	}
+	c.replyAt = time.Now()
 	c.enter(phaseReplying)
 	c.replies++
 	id := c.replies
@@ -1257,6 +1288,9 @@ func (c *conversation) idle(why string, how activity.Ending) {
 	c.stopStreaming()
 	c.disarm()
 	c.closing = false
+	c.talking = false
+	c.talkLimits = 0
+	c.answering = false
 
 	if was != phaseIdle {
 		if rt, ok := c.be.(*rtBackend); ok {
@@ -1357,6 +1391,9 @@ func (c *conversation) showPhase(override string) {
 }
 
 func (c *conversation) enter(p phase) {
+	if p != phaseThinking {
+		c.stopThinkingSound()
+	}
 	c.phase = p
 	c.visible.Store(int32(p))
 	c.shown.Phase = p.String()

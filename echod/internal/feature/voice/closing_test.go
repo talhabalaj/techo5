@@ -10,8 +10,9 @@ func TestClosingPhrase(t *testing.T) {
 	for text, want := range map[string]bool{
 		"Thank you.": true, " thanks!": true, "That's all.": true, "That’s it": true, "Never mind.": true,
 		"Goodbye!": true, "I'm good.": true, "Danke schön.": true, "C'est tout.": true, "Спасибо.": true,
-		"以上です。": true,
-		"":      false, "Thanks, and what's the weather?": false, "Thank you, turn off the lights.": false,
+		"以上です。": true, "Cool.": true, "Yeah.": true, "Okay, cool.": true, "Theek hai.": true,
+		"ठीक है।": true, "شکریہ": true, "Cool, play some music.": false, "Yeah, turn it up.": false,
+		"": false, "Thanks, and what's the weather?": false, "Thank you, turn off the lights.": false,
 		"What time is it?": false, "Good": false,
 	} {
 		if got := closingPhrase(text); got != want {

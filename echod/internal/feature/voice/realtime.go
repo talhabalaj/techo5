@@ -58,9 +58,26 @@ func SetRealtime(gate func() ToolGate, instr func() string) {
 	newGate, instructions = gate, instr
 }
 
+// hangUpTool is the function a fluid session's model calls to end the conversation, like hanging up a call:
+// the microphone is open throughout, so it, not a silence timer alone, decides when nobody is talking to it.
+const (
+	hangUpTool         = "end_conversation"
+	hangUpDescription  = "End this voice conversation and stop listening, like hanging up a call. Call it when the person is done, or when what you hear is not meant for you."
+	hangUpInstructions = "\n\nThis is an open conversation, like a phone call: the microphone stays on between turns, so you also hear the room. " +
+		"If what you hear is not addressed to you (background noise, music or a TV, people talking to each other, a beep, or your own voice echoing), " +
+		"do not reply to it: call end_conversation. When the person is finished (thanks, goodbye, that's all, nothing more to ask), " +
+		"answer briefly if needed and then call end_conversation. Never ask whether they need anything else."
+)
+
 const (
 	// realtimeTurn is the longest one turn's session may run, whatever happens in it.
 	realtimeTurn = 5 * time.Minute
+	// realtimeConversation is the same for a fluid session, which is a whole conversation, not one turn.
+	realtimeConversation = 20 * time.Minute
+	// fluidSilence and fluidThreshold are the provider's speech detection in a fluid session: how long a
+	// pause ends a turn, and how loud speech has to be, from 0 to 1.
+	fluidSilence   = 500 * time.Millisecond
+	fluidThreshold = 0.7
 	// realtimePreroll is the most speech kept while the session opens: what is said meanwhile is sent once
 	// it is open.
 	realtimePreroll = 16000 * 15
@@ -109,6 +126,7 @@ type rtBackend struct {
 	gen     int     // which turn's events are wanted
 	preroll []int16
 	ended   bool // the speaker finished before the session was open
+	fluid   bool // the open conversation is fluid (config.Realtime.Fluid), set as it opens
 
 	// counting is the turns' minutes being counted (closeLocked), off the conversation's goroutine.
 	counting sync.WaitGroup
@@ -130,6 +148,9 @@ type rtTurn struct {
 	cap    *time.Timer
 	saying strings.Builder
 	spoke  bool // audio of the answer has gone to the reply
+	// dropping is an answer canceled (CancelReply) whose audio may still be on its way: it is dropped,
+	// and its end is not an answer, until the next answer begins.
+	dropping bool
 }
 
 type rtSession interface {
@@ -137,6 +158,8 @@ type rtSession interface {
 	EndOfSpeech() error
 	ToolResult(callID, name, output string) error
 	Continue() error
+	Cancel() error
+	ClearInput() error
 	Events() <-chan realtime.Event
 	Close() error
 }
@@ -194,6 +217,7 @@ func (r *rtBackend) startFrom(gen int) error {
 	r.closeLocked()
 	r.gen++
 	r.preroll, r.ended = r.preroll[:0], false
+	r.fluid = config.Get().Realtime.Fluid()
 	opening := r.gen
 	safe.Go("realtime open", func() { r.open(opening) })
 	return nil
@@ -256,10 +280,21 @@ func (r *rtBackend) open(gen int) {
 			Parameters: ht.InputSchema})
 	}
 
-	sess, err := r.dial(ctx, realtime.Config{
+	r.mu.Lock()
+	fluid := r.fluid
+	r.mu.Unlock()
+	cfg := realtime.Config{
 		Provider: rc.Provider, Key: rc.Key, Endpoint: rc.Endpoint, Model: rc.Model, Voice: rc.Voice,
 		Instructions: instructions(), Functions: fns,
-	})
+	}
+	if fluid {
+		cfg.ServerTurns, cfg.Silence, cfg.Threshold = true, fluidSilence, fluidThreshold
+		// The model decides when the call is over, as a person on the phone would.
+		cfg.Functions = append(cfg.Functions, realtime.Function{Name: hangUpTool, Description: hangUpDescription,
+			Parameters: map[string]any{"type": "object", "properties": map[string]any{}}})
+		cfg.Instructions += hangUpInstructions
+	}
+	sess, err := r.dial(ctx, cfg)
 	r.mu.Lock()
 	if r.gen != gen {
 		r.mu.Unlock()
@@ -275,7 +310,11 @@ func (r *rtBackend) open(gen int) {
 		return
 	}
 	t.sess, t.at = sess, r.now()
-	limit := min(realtimeTurn, time.Duration(rc.SecondsLeft(t.at))*time.Second)
+	most := realtimeTurn
+	if fluid {
+		most = realtimeConversation
+	}
+	limit := min(most, time.Duration(rc.SecondsLeft(t.at))*time.Second)
 	t.cap = time.AfterFunc(limit, func() {
 		r.mu.Lock()
 		stale := r.gen != gen
@@ -298,11 +337,12 @@ func (r *rtBackend) open(gen int) {
 	if len(pre) > 0 {
 		_ = sess.Audio(pre)
 	}
-	if ended {
-		_ = sess.EndOfSpeech()
+	if ended && !fluid {
+		err := sess.EndOfSpeech()
+		slog.Info("realtime: end of speech sent as it opened", "err", err)
 	}
 	t.send.Unlock()
-	slog.Info("realtime: session open", "provider", rc.Provider, "functions", len(fns))
+	slog.Info("realtime: session open", "provider", rc.Provider, "functions", len(fns), "fluid", fluid)
 	safe.Go("realtime events", func() { r.pump(t) })
 }
 
@@ -338,13 +378,64 @@ func (r *rtBackend) Audio(frame []byte) error {
 
 // End says the speaker has finished: the answer is asked for.
 func (r *rtBackend) End() error {
+	// A fluid session's provider hears that for itself, and answers without being asked.
+	if r.isFluid() {
+		return nil
+	}
 	t := r.sending(func() { r.ended = true })
 	if t == nil {
 		return nil
 	}
 	t.send.Lock()
 	defer t.send.Unlock()
-	return t.sess.EndOfSpeech()
+	err := t.sess.EndOfSpeech()
+	slog.Info("realtime: end of speech sent", "err", err)
+	return err
+}
+
+// isFluid is whether the open conversation is fluid.
+func (r *rtBackend) isFluid() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fluid
+}
+
+// CancelReply stops the answer being made, somebody having talked over it: what is still to come of it is
+// dropped, and the provider is told, off the conversation's goroutine since a write can wait.
+func (r *rtBackend) CancelReply() {
+	r.mu.Lock()
+	t := r.turn
+	if t == nil {
+		r.mu.Unlock()
+		return
+	}
+	t.dropping = true
+	t.saying.Reset()
+	t.spoke = false
+	r.mu.Unlock()
+	safe.Go("realtime cancel", func() {
+		t.send.Lock()
+		err := t.sess.Cancel()
+		t.send.Unlock()
+		slog.Info("realtime: answer canceled", "err", err)
+	})
+}
+
+// ClearInput drops what the provider has of the microphone and has not taken as speech: an answer's own
+// echo, once it has played. Off the conversation's goroutine, as CancelReply.
+func (r *rtBackend) ClearInput() {
+	r.mu.Lock()
+	t := r.turn
+	r.mu.Unlock()
+	if t == nil {
+		return
+	}
+	safe.Go("realtime clear", func() {
+		t.send.Lock()
+		err := t.sess.ClearInput()
+		t.send.Unlock()
+		slog.Info("realtime: input cleared after the answer", "err", err)
+	})
 }
 
 // Stop ends the turn's session at once, and what it was saying with it. Safe from any goroutine.
@@ -393,6 +484,27 @@ func (r *rtBackend) pump(t *rtTurn) {
 	for e := range t.sess.Events() {
 		if !r.current(t) {
 			return
+		}
+		switch e.Kind {
+		case realtime.SpeechStarted:
+			r.postFor(t, event{kind: evUserSpeech})
+			continue
+		case realtime.SpeechStopped:
+			r.postFor(t, event{kind: evUserDone})
+			continue
+		case realtime.Responding:
+			r.mu.Lock()
+			t.dropping = false
+			r.mu.Unlock()
+			r.postFor(t, event{kind: evResponding})
+			continue
+		case realtime.Audio, realtime.Saying, realtime.Said, realtime.Done, realtime.Interrupt:
+			r.mu.Lock()
+			dropping := t.dropping
+			r.mu.Unlock()
+			if dropping {
+				continue
+			}
 		}
 		switch e.Kind {
 		case realtime.Heard:
@@ -553,6 +665,11 @@ func (r *rtBackend) call(t *rtTurn, name, args string) string {
 	}
 	defer t.gate.EndRound() // the model asks for one call at a time: each is a round
 
+	if name == hangUpTool {
+		slog.Info("realtime: tool", "name", name)
+		r.postFor(t, event{kind: evHangUp})
+		return "ok: the conversation is ending. Say nothing more."
+	}
 	ht, fromHA := t.tools[name]
 	if !fromHA {
 		var tc llm.ToolCall
@@ -561,7 +678,7 @@ func (r *rtBackend) call(t *rtTurn, name, args string) string {
 		slog.Info("realtime: tool", "name", name, "args", args, "result", out)
 		return out
 	}
-	readOnly := ht.ReadOnly() || readOnlyTools[name]
+	readOnly := ht.ReadOnly() || readOnlyTools[haBase(name)]
 	if ok, refused := t.gate.Allow(readOnly); !ok {
 		slog.Warn("realtime: a Home Assistant tool refused after reading outside words", "name", name)
 		return refused
@@ -606,10 +723,21 @@ func bringsOutsideWords(name string) bool {
 			return true
 		}
 	}
-	if readOnlyTools[name] {
+	base := haBase(name)
+	if readOnlyTools[base] {
 		return false
 	}
-	return !strings.HasPrefix(name, "Hass")
+	return !strings.HasPrefix(base, "Hass")
+}
+
+// haBase is a Home Assistant tool's own name: since 2026.x its MCP server names a tool after the API that
+// offers it, "intent__HassTurnOn" or "homeassistant__GetLiveContext", and the part after the last "__" is
+// the name the rules above know.
+func haBase(name string) string {
+	if i := strings.LastIndex(name, "__"); i >= 0 {
+		return name[i+2:]
+	}
+	return name
 }
 
 // clipText is s cut to at most n bytes, at a character's start.

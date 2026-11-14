@@ -51,6 +51,14 @@ type Config struct {
 	Voice        string
 	Instructions string
 	Functions    []Function
+
+	// ServerTurns has the provider decide when somebody has finished (its own speech detection) and
+	// answer by itself, in place of EndOfSpeech; it then says when speech starts and stops (SpeechStarted,
+	// SpeechStopped). Silence is how long a pause ends a turn, Threshold how loud speech has to be (0..1);
+	// zero for the provider's own.
+	ServerTurns bool
+	Silence     time.Duration
+	Threshold   float64
 }
 
 // Kinds of event.
@@ -64,7 +72,12 @@ const (
 	Done      = "done"      // the answer is finished
 	Empty     = "empty"     // nothing was heard: there is nothing to answer
 	Failed    = "failed"    // the session failed (Err)
-	Interrupt = "interrupt" // the provider ended its answer early (the device never asks it to)
+	Interrupt = "interrupt" // the provider ended its answer early, or was asked to (Cancel)
+
+	// With ServerTurns only.
+	SpeechStarted = "speech_started" // the provider hears somebody start speaking
+	SpeechStopped = "speech_stopped" // ... and stop: it answers by itself
+	Responding    = "responding"     // an answer has begun (each response, so one canceled can be told apart)
 )
 
 // Event is something from the session.
@@ -88,6 +101,10 @@ type codec interface {
 	toolResult(callID, name, output string) []any
 	// goOn is what has the model go on once every call's result is in; nothing where it goes on by itself.
 	goOn() []any
+	// cancel stops the answer being made, nil where the provider has no way to.
+	cancel() []any
+	// clearInput drops what has been sent and not yet taken as speech, nil where there is no such thing.
+	clearInput() []any
 	// ready is whether a message says the session is set up, for a provider that says so (Gemini); a
 	// provider that does not answers true to its first message, or to none (readyFirst).
 	ready(msg []byte) bool
@@ -186,7 +203,7 @@ func codecFor(provider string) (codec, error) {
 	case OpenAI:
 		return openAI{base: "wss://api.openai.com/v1/realtime", defaultModel: "gpt-realtime", defaultVoice: "marin", transcribe: "gpt-4o-mini-transcribe"}, nil
 	case XAI:
-		return openAI{base: "wss://api.x.ai/v1/realtime", defaultModel: "grok-voice", defaultVoice: "Ara"}, nil
+		return openAI{base: "wss://api.x.ai/v1/realtime", defaultModel: "grok-voice", defaultVoice: "Ara", flatTurns: true}, nil
 	case Gemini:
 		return &gemini{heard: new(strings.Builder)}, nil
 	}
@@ -230,6 +247,29 @@ func (s *Session) EndOfSpeech() error {
 // response that made them is answered.
 func (s *Session) ToolResult(callID, name, output string) error {
 	for _, m := range s.codec.toolResult(callID, name, output) {
+		if err := s.write(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Cancel stops the answer being made (somebody talked over it). What it already sent is the caller's to
+// stop playing.
+func (s *Session) Cancel() error {
+	for _, m := range s.codec.cancel() {
+		if err := s.write(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ClearInput drops the audio sent since the last turn that the provider has not taken as speech: with
+// ServerTurns, what the microphone picked up of an answer while it played, which the provider would
+// otherwise take as said to it the next time it hears anything.
+func (s *Session) ClearInput() error {
+	for _, m := range s.codec.clearInput() {
 		if err := s.write(m); err != nil {
 			return err
 		}

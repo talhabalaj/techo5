@@ -25,7 +25,16 @@ type Realtime struct {
 	DailyMinutes int    `json:"daily_minutes,omitempty"`
 	UsedDay      string `json:"used_day,omitempty"`
 	UsedSeconds  int    `json:"used_seconds,omitempty"`
+
+	// Classic is the device deciding when somebody has finished and opening a turn of its own for every
+	// follow-up, as TECHO5 does. Off (the default here) is fluid: the provider hears when somebody stops,
+	// the conversation is one session with the microphone open throughout, and talking over an answer
+	// stops it. Fluid needs a provider with its own speech detection (OpenAI, xAI).
+	Classic bool `json:"classic,omitempty"`
 }
+
+// Fluid is whether realtime voice runs as one open conversation the provider takes turns in (Classic).
+func (r Realtime) Fluid() bool { return !r.Classic && (r.Provider == "xai" || r.Provider == "openai") }
 
 const (
 	DefaultDailyMinutes = 30
@@ -83,6 +92,11 @@ func (w RealtimeWriter) SetKey(key string) error {
 
 func (w RealtimeWriter) SetMCPToken(token string) error {
 	return w.st.Update(func(c *Config) { c.Realtime.MCPToken = token })
+}
+
+// SetClassic picks the device's own turn-taking (true) or a fluid conversation (false).
+func (w RealtimeWriter) SetClassic(classic bool) error {
+	return w.st.Update(func(c *Config) { c.Realtime.Classic = classic })
 }
 
 // Used adds seconds to the day's count, starting it over on a new day.

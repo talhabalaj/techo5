@@ -14,6 +14,18 @@ var closings = map[string]bool{
 	"that's all": true, "that is all": true, "that's it": true, "that's all thanks": true,
 	"that's all thank you": true, "never mind": true, "nevermind": true, "goodbye": true, "bye": true,
 	"bye bye": true, "i'm good": true, "i'm done": true, "we're done": true, "nothing else": true,
+	// Acknowledgements: said into a follow-up they are the room talking, or a nod, not a request, and
+	// answering each opened another follow-up, so a few in a row sounded like the device talking to itself.
+	"cool": true, "ok": true, "okay": true, "ok cool": true, "okay cool": true, "yeah": true, "yeah cool": true,
+	"alright": true, "all right": true, "great": true, "nice": true, "got it": true, "good night": true,
+	"ok bye": true, "okay bye": true, "ok thanks": true, "okay thanks": true, "cool thanks": true,
+	"mm": true, "hmm": true, "mhm": true, "uh huh": true, "stop": true, "shut up": true,
+	// Urdu and Hindi, as the transcriber writes them: Latin, Devanagari and Urdu script.
+	"theek hai": true, "thik hai": true, "acha": true, "achha": true, "accha": true, "shukriya": true,
+	"bas": true, "bas karo": true, "chalo": true, "khuda hafiz": true, "allah hafiz": true,
+	"ठीक है": true, "अच्छा": true, "शुक्रिया": true, "बस": true, "बस करो": true, "चलो": true,
+	"ٹھیک ہے": true, "اچھا": true, "شکریہ": true, "بس": true, "بس کرو": true, "چلو": true,
+	"خدا حافظ": true, "اللہ حافظ": true,
 	// The same in the other languages the screen offers.
 	"danke": true, "danke schön": true, "danke dir": true, "das war's": true, "das wär's": true,
 	"tschüss": true, "egal": true, "vergiss es": true,
@@ -34,7 +46,7 @@ var closings = map[string]bool{
 func closingPhrase(text string) bool {
 	text = strings.ReplaceAll(strings.ToLower(text), "’", "'")
 	words := strings.FieldsFunc(text, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '\''
+		return !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsDigit(r) && r != '\''
 	})
 	if len(words) == 0 {
 		return false

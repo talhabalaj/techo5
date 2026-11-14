@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ type fakeSession struct {
 	audio   int
 	ended   int
 	goOns   int
+	cleared int
 	results []string
 	closed  bool
 	events  chan realtime.Event
@@ -42,6 +44,8 @@ func (s *fakeSession) ToolResult(id, name, out string) error {
 	return nil
 }
 func (s *fakeSession) Continue() error               { s.mu.Lock(); s.goOns++; s.mu.Unlock(); return nil }
+func (s *fakeSession) Cancel() error                 { return nil }
+func (s *fakeSession) ClearInput() error             { s.mu.Lock(); s.cleared++; s.mu.Unlock(); return nil }
 func (s *fakeSession) Events() <-chan realtime.Event { return s.events }
 func (s *fakeSession) Close() error {
 	s.mu.Lock()
@@ -110,6 +114,7 @@ func newRTRig(t *testing.T) *rtRig {
 	_ = config.Set().Realtime().Set("openai", "", "", "", 0)
 	_ = config.Set().Realtime().SetKey("sk-test")
 	_ = config.Set().Realtime().SetMCPToken("ha-token")
+	_ = config.Set().Realtime().SetClassic(true) // these are the device's own turn-taking; fluid_test.go has the other
 	g := &rtRig{gate: &fakeGate{}, mcp: &fakeMCP{}, dialed: make(chan struct{}, 8)}
 	wasGate := newGate
 	newGate = func() ToolGate { return g.gate }
@@ -122,7 +127,15 @@ func newRTRig(t *testing.T) *rtRig {
 		return g.mcp
 	}
 	g.r.dial = func(ctx context.Context, c realtime.Config) (rtSession, error) {
-		if c.Key != "sk-test" || c.Provider != "openai" || len(c.Functions) != 5 {
+		// A fluid session also offers end_conversation, and says how to use it.
+		want := 5
+		if c.ServerTurns {
+			want = 6
+			if last := c.Functions[len(c.Functions)-1]; last.Name != hangUpTool || !strings.Contains(c.Instructions, hangUpTool) {
+				t.Errorf("fluid session without %s: %+v", hangUpTool, last)
+			}
+		}
+		if c.Key != "sk-test" || c.Provider != "openai" || len(c.Functions) != want {
 			t.Errorf("dialed with %+v", c)
 		}
 		s := newFakeSession()
@@ -285,6 +298,10 @@ func TestOutsideWords(t *testing.T) {
 		"HassTurnOn": false, "HassLightSet": false, "GetLiveContext": false, "GetDateTime": false,
 		"HassGetWeather": true, "get_headlines": true, "read_inbox_summary": true, "calendar_get_events": true,
 		"script_morning": true,
+		// Home Assistant 2026.x names tools after the API that offers them.
+		"intent__HassTurnOn": false, "light__HassLightSet": false, "homeassistant__GetLiveContext": false,
+		"llm__GetDateTime": false, "todo__get_items": true, "media_player__search_media": true,
+		"script__morning": true,
 	} {
 		if got := bringsOutsideWords(name); got != want {
 			t.Errorf("%s: %v, want %v", name, got, want)
@@ -373,6 +390,7 @@ func TestRealtimeDailyCap(t *testing.T) {
 	_ = config.Set().Realtime().Set("openai", "", "", "", 0)
 	_ = config.Set().Realtime().SetKey("sk-test")
 	_ = config.Set().Realtime().SetMCPToken("ha-token")
+	_ = config.Set().Realtime().SetClassic(true) // these are the device's own turn-taking; fluid_test.go has the other
 	_ = config.Set().Realtime().Used(daily-1, now)
 	_ = g.r.Start("")
 	s := g.waitDial(t)

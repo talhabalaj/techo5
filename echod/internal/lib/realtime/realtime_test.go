@@ -345,6 +345,8 @@ func TestOpenAIFailuresAndErrors(t *testing.T) {
 		}
 		return []string{
 			`{"type":"error","error":{"code":"conversation_already_has_active_response","message":"busy"}}`,
+			// xAI's, for a cancel after it stopped the answer itself.
+			`{"type":"error","error":{"code":"invalid_request_error","message":"Cancellation failed: no active response found"}}`,
 			`{"type":"response.done","response":{"status":"failed","status_details":{"error":{"message":"quota exceeded"}},"output":[]}}`,
 		}
 	}}

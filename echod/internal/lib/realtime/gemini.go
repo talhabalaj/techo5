@@ -102,6 +102,10 @@ func (g *gemini) endOfSpeech() []any {
 // goOn is nothing: Gemini goes on by itself once a call is answered.
 func (g *gemini) goOn() []any { return nil }
 
+func (g *gemini) cancel() []any { return nil }
+
+func (g *gemini) clearInput() []any { return nil }
+
 // ready is the setupComplete that answers the setup: until then nothing else is sent.
 func (g *gemini) ready(msg []byte) bool {
 	var m struct {
