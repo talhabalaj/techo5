@@ -21,7 +21,9 @@ type Client struct {
 	URL, Token string
 }
 
-var hc = &http.Client{Timeout: 20 * time.Second}
+// 60 s: a play request is answered only once Music Assistant has fetched the tracks, which for an
+// artist on a streaming service can take it well over 20 s. Callers bound their own requests tighter.
+var hc = &http.Client{Timeout: 60 * time.Second}
 
 // do runs a command and decodes its result into out, when out is not nil.
 func (c Client) do(ctx context.Context, command string, args map[string]any, out any) error {

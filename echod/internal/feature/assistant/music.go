@@ -48,13 +48,22 @@ func playMusic(query, kind, source string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	pctx, pcancel := context.WithTimeout(context.Background(), maStartWait+15*time.Second)
-	defer pcancel()
-	if err := playOnMA(pctx, f.pick.URI); err != nil {
-		return "", err
-	}
-	return f.said(), nil
+	// Music Assistant answers the play request only once it has fetched the tracks, which for an artist
+	// on a streaming service takes it twenty seconds or more: the conversation is not held for that. The
+	// pick is found, so the request goes on in the background, and a failure there is only logged.
+	uri, said := f.pick.URI, f.said()
+	go func() {
+		pctx, pcancel := context.WithTimeout(context.Background(), maPlayWait)
+		defer pcancel()
+		if err := playOnMA(pctx, uri); err != nil {
+			slog.Warn("music: playing what was found failed", "uri", uri, "err", err)
+		}
+	}()
+	return said, nil
 }
+
+// maPlayWait is how long a play request has, in the background, to be taken and to start playing.
+var maPlayWait = 90 * time.Second
 
 // musicPick is what findMusic chose to play, and where from, for saying so.
 type musicPick struct {
