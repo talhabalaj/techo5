@@ -74,6 +74,27 @@ func TestFluidSession(t *testing.T) {
 	// The answer's echo is dropped at the provider once it has played.
 	g.r.ClearInput()
 	waitUntilT(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.cleared == 1 })
+
+	// While the device speaks, the provider gets silence in the microphone's place, for the echo's tail too.
+	loud := func() int { s.mu.Lock(); defer s.mu.Unlock(); return s.loud }
+	speech := make([]byte, 320)
+	for i := range speech {
+		speech[i] = 0x11
+	}
+	before := loud()
+	g.r.Deafen(true, 0)
+	_ = g.r.Audio(speech)
+	g.r.Deafen(false, time.Hour)
+	_ = g.r.Audio(speech)
+	if loud() != before {
+		t.Fatal("the microphone reached the provider while the device was speaking")
+	}
+	g.r.Deafen(true, 0)
+	g.r.Deafen(false, 0)
+	_ = g.r.Audio(speech)
+	if loud() != before+160 {
+		t.Fatalf("loud samples %d, want %d once the answer is over", loud()-before, 160)
+	}
 }
 
 // fluidTurn is a conversation listening in a fluid realtime turn, its backend with no session behind it.
@@ -93,9 +114,12 @@ func fluidTurn(t *testing.T) *conversation {
 	return c
 }
 
-// The phases go round in one turn: they stop and it thinks, its answer plays, talking over it stops it,
-// an answer with nothing to say leaves it listening, and silence after that ends it.
+// The phases go round in one turn: they stop and it thinks, its answer plays, talking over it stops it
+// (when barge-in is on), an answer with nothing to say leaves it listening, and silence after that ends it.
 func TestFluidConversation(t *testing.T) {
+	was := bargeIn
+	bargeIn = true
+	t.Cleanup(func() { bargeIn = was })
 	c := fluidTurn(t)
 	step := func(kind eventKind, want phase) {
 		t.Helper()
@@ -123,6 +147,37 @@ func TestFluidConversation(t *testing.T) {
 	step(evUserDone, phaseThinking)
 	step(evRunEnd, phaseListening)
 	step(evTimeout, phaseIdle)
+}
+
+// By default nothing heard while the device speaks stops the answer: it would be the answer itself. The
+// microphone goes to the provider as silence from the answer's start until its echo has died away.
+func TestFluidAnswerNotStoppedByItsEcho(t *testing.T) {
+	c := fluidTurn(t)
+	rt := c.be.(*rtBackend)
+	c.handle(event{kind: evUserSpeech})
+	c.handle(event{kind: evUserDone})
+	c.handle(event{kind: evStreamAudio, audio: make([]byte, 64)})
+	if c.phase != phaseReplying {
+		t.Fatalf("phase %s, want replying", c.phase)
+	}
+	if !rt.deafened() {
+		t.Fatal("the provider hears the microphone while the answer plays")
+	}
+	c.replyAt = time.Now().Add(-5 * time.Second)
+	c.handle(event{kind: evUserSpeech})
+	if c.phase != phaseReplying {
+		t.Fatalf("speech during the answer moved it to %s", c.phase)
+	}
+	c.fluidListen(true)
+	if !rt.deafened() {
+		t.Fatal("the echo's tail reaches the provider")
+	}
+	rt.mu.Lock()
+	rt.deafUntil = time.Time{}
+	rt.mu.Unlock()
+	if rt.deafened() {
+		t.Fatal("still deaf after the answer and its tail")
+	}
 }
 
 // Talking that never pauses, through every limit, is the room: a song, not a person.

@@ -62,11 +62,13 @@ func SetRealtime(gate func() ToolGate, instr func() string) {
 // the microphone is open throughout, so it, not a silence timer alone, decides when nobody is talking to it.
 const (
 	hangUpTool         = "end_conversation"
-	hangUpDescription  = "End this voice conversation and stop listening, like hanging up a call. Call it when the person is done, or when what you hear is not meant for you."
+	hangUpDescription  = "End this voice conversation and stop listening, like hanging up a call. Call it when the person is done, or when what you hear later is not meant for you; never on the first request."
 	hangUpInstructions = "\n\nThis is an open conversation, like a phone call: the microphone stays on between turns, so you also hear the room. " +
-		"If what you hear is not addressed to you (background noise, music or a TV, people talking to each other, a beep, or your own voice echoing), " +
-		"do not reply to it: call end_conversation. When the person is finished (thanks, goodbye, that's all, nothing more to ask), " +
-		"answer briefly if needed and then call end_conversation. Never ask whether they need anything else."
+		"Somebody said your wake word to start it, so the first thing you hear is meant for you: act on it. " +
+		"If you only caught part of a request, act on what is clear, or ask in a few words what they want; do not hang up on it. " +
+		"Later in the conversation, if what you hear is plainly not addressed to you (music or a TV, people talking to each other, noise), do not reply to it: call end_conversation. " +
+		"Also call it when the person is finished (thanks, goodbye, that's all, nothing more to ask). " +
+		"After calling end_conversation say nothing. Never ask whether they need anything else."
 )
 
 const (
@@ -77,7 +79,7 @@ const (
 	// fluidSilence and fluidThreshold are the provider's speech detection in a fluid session: how long a
 	// pause ends a turn, and how loud speech has to be, from 0 to 1.
 	fluidSilence   = 500 * time.Millisecond
-	fluidThreshold = 0.7
+	fluidThreshold = 0.5 // low enough for a request said across the room; the answer itself is not sent (Deafen)
 	// realtimePreroll is the most speech kept while the session opens: what is said meanwhile is sent once
 	// it is open.
 	realtimePreroll = 16000 * 15
@@ -127,6 +129,11 @@ type rtBackend struct {
 	preroll []int16
 	ended   bool // the speaker finished before the session was open
 	fluid   bool // the open conversation is fluid (config.Realtime.Fluid), set as it opens
+	// deaf is the device speaking an answer in a fluid conversation: the provider gets silence instead of
+	// the microphone, which would otherwise carry the answer back to it (the echo canceller takes off only
+	// a few dB), to be heard as somebody talking and answered. deafUntil keeps it so for the echo's tail.
+	deaf      bool
+	deafUntil time.Time
 
 	// counting is the turns' minutes being counted (closeLocked), off the conversation's goroutine.
 	counting sync.WaitGroup
@@ -151,6 +158,8 @@ type rtTurn struct {
 	// dropping is an answer canceled (CancelReply) whose audio may still be on its way: it is dropped,
 	// and its end is not an answer, until the next answer begins.
 	dropping bool
+	// hungUp is the model having ended the conversation: nothing more is asked of it after that call.
+	hungUp bool
 }
 
 type rtSession interface {
@@ -371,9 +380,35 @@ func (r *rtBackend) Audio(frame []byte) error {
 	if t == nil {
 		return nil
 	}
+	if r.deafened() {
+		clear(pcm)
+	}
 	t.send.Lock()
 	defer t.send.Unlock()
 	return t.sess.Audio(pcm)
+}
+
+// Deafen stops (on) or restarts the microphone going to the provider, sending silence in its place; on
+// restarting it stays silent for tail more, the room still ringing with the answer's end.
+func (r *rtBackend) Deafen(on bool, tail time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if on == r.deaf {
+		return
+	}
+	r.deaf = on
+	r.deafUntil = time.Time{}
+	if !on {
+		r.deafUntil = r.now().Add(tail)
+	}
+	slog.Info("realtime: microphone to the provider", "deaf", on)
+}
+
+// deafened is whether the microphone goes to the provider as silence now.
+func (r *rtBackend) deafened() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.deaf || r.now().Before(r.deafUntil)
 }
 
 // End says the speaker has finished: the answer is asked for.
@@ -535,7 +570,14 @@ func (r *rtBackend) pump(t *rtTurn) {
 			_ = t.sess.ToolResult(e.CallID, e.Name, out)
 			t.send.Unlock()
 		case realtime.Calls:
-			// Every call of the response is answered (each was, as it came): one request to go on.
+			// Every call of the response is answered (each was, as it came): one request to go on. Not after
+			// hanging up: asked to go on, the model says something anyway ("Silence.").
+			r.mu.Lock()
+			hungUp := t.hungUp
+			r.mu.Unlock()
+			if hungUp {
+				continue
+			}
 			t.send.Lock()
 			_ = t.sess.Continue()
 			t.send.Unlock()
@@ -667,6 +709,9 @@ func (r *rtBackend) call(t *rtTurn, name, args string) string {
 
 	if name == hangUpTool {
 		slog.Info("realtime: tool", "name", name)
+		r.mu.Lock()
+		t.hungUp = true
+		r.mu.Unlock()
 		r.postFor(t, event{kind: evHangUp})
 		return "ok: the conversation is ending. Say nothing more."
 	}

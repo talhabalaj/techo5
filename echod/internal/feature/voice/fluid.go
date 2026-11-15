@@ -18,8 +18,14 @@ import (
 // talked over), and idle when nothing more is said, a closing phrase was heard, or it was canceled.
 
 var (
-	// bargeIn is whether talking over an answer stops it.
-	bargeIn = true
+	// bargeIn is whether talking over an answer stops it even with the built-in echo canceller. Off: that
+	// one takes only a few dB off the answer, so the provider gets silence while the device speaks and
+	// nothing it hears then is a person. With WebRTC's canceller (echoSafe) the microphone stays open and
+	// talking over an answer stops it whatever this says.
+	bargeIn = false
+	// echoTail is how long after an answer stops sounding the provider still gets silence: the room and the
+	// speaker ring on a little, and the start of what follows would otherwise be the answer's own end.
+	echoTail = 600 * time.Millisecond
 	// bargeInAfter is how long an answer plays before talking over it stops it: what the provider hears
 	// at an answer's very start is mostly the answer itself, before the echo canceller has caught up.
 	bargeInAfter = 700 * time.Millisecond
@@ -56,7 +62,7 @@ func (c *conversation) fluidEvent(e event) bool {
 			slog.Info("fluid: still talking", "slot", c.slot+1)
 			c.fluidListen(false)
 		case phaseReplying:
-			if !bargeIn {
+			if !bargeIn && !c.echoSafe() {
 				return true
 			}
 			if since := time.Since(c.replyAt); since < bargeInAfter {
@@ -148,6 +154,22 @@ func (c *conversation) fluidEvent(e event) bool {
 		return false
 	}
 	return false
+}
+
+// fluidPhase follows a fluid conversation into phase p: while the device speaks an answer the provider
+// hears silence, not the answer coming back through the microphone.
+func (c *conversation) fluidPhase(p phase) {
+	rt, ok := c.be.(*rtBackend)
+	if !ok || !rt.isFluid() {
+		return
+	}
+	rt.Deafen(p == phaseReplying && !c.echoSafe(), echoTail)
+}
+
+// echoSafe is whether the echo canceller running takes enough of an answer off the microphone for it to
+// stay open while the device speaks: WebRTC's does; the built-in filter does not.
+func (c *conversation) echoSafe() bool {
+	return c.source != nil && c.source.CancelEngine() == "webrtc"
 }
 
 // fluidThink is think without closing the microphone, and without the thinking sound: with the microphone

@@ -20,6 +20,7 @@ import (
 type fakeSession struct {
 	mu      sync.Mutex
 	audio   int
+	loud    int // samples that were not silence
 	ended   int
 	goOns   int
 	cleared int
@@ -33,6 +34,11 @@ func newFakeSession() *fakeSession { return &fakeSession{events: make(chan realt
 func (s *fakeSession) Audio(p []int16) error {
 	s.mu.Lock()
 	s.audio += len(p)
+	for _, v := range p {
+		if v != 0 {
+			s.loud++
+		}
+	}
 	s.mu.Unlock()
 	return nil
 }

@@ -941,6 +941,13 @@ func (c *conversation) start(n nextTurn) (started bool) {
 		slog.Info("wake word ignored, still listening", "slot", slot+1)
 		return false
 	}
+	// The same wake word while a fluid answer is being spoken is the answer heard back: a voice the model
+	// takes for the word restarted the conversation over and over. Whether to stop an answer is the
+	// provider's to decide, from what it hears; the action button stops one too.
+	if c.phase == phaseReplying && slot == c.slot && !n.continued && c.fluid() {
+		slog.Info("fluid: wake word during the answer, taken for its echo", "slot", slot+1)
+		return false
+	}
 
 	// A run is open at Home Assistant's wake word stage: it is stopped, and the turn waits for it to
 	// close, as one that interrupts a turn does.
@@ -1395,6 +1402,7 @@ func (c *conversation) enter(p phase) {
 		c.stopThinkingSound()
 	}
 	c.phase = p
+	c.fluidPhase(p)
 	c.visible.Store(int32(p))
 	c.shown.Phase = p.String()
 	Changed.Emit(c.shown)
