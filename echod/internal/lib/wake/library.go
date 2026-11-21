@@ -85,6 +85,13 @@ func (l *Library) Dir() string { return l.dir }
 func (l *Library) Ours() []Model {
 	l.muOurs.Lock()
 	defer l.muOurs.Unlock()
+	// The built-in words are listed with ours, so Home Assistant offers them and a selection finds them, but they
+	// are never in the directory, so a purge cannot touch them.
+	if Builtin != nil {
+		if b := Builtin(); len(b) > 0 {
+			return append(slices.Clip(l.ours), b...)
+		}
+	}
 	return l.ours
 }
 

@@ -41,6 +41,9 @@ type backend interface {
 
 // newBackend builds the engine for one of them.
 func newBackend(k wake.Kind) (backend, error) {
+	if k == wake.KindPryon {
+		return newPryonBackend()
+	}
 	if k == wake.KindOpenWakeWord {
 		front, err := oww.New()
 		if err != nil {

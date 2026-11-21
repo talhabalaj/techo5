@@ -10,6 +10,7 @@ import (
 	"github.com/zserge/microwakeword"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/oww"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/pryon"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safename"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/tflite"
 )
@@ -33,7 +34,20 @@ type Kind string
 const (
 	KindOpenWakeWord  Kind = "openwakeword"
 	KindMicroWakeWord Kind = "microwakeword"
+
+	// KindPryon is Amazon's own engine, the Echo Dot 2nd gen's stock one (lib/pryon). Its model is not a file
+	// in the model directory but in the device's Fire OS partition, so it is offered through Builtin.
+	KindPryon Kind = "pryon"
 )
+
+// Builtin is the wake words the device has that are not files in the model directory: Amazon's "Alexa" on an
+// Echo Dot 2nd gen whose Fire OS partition carries it (lib/pryon). A variable so a test can say there are none.
+var Builtin = func() []Model {
+	if !pryon.Available() {
+		return nil
+	}
+	return []Model{{ID: pryon.ID, Phrase: pryon.Phrase, Languages: []string{"en"}, Kind: KindPryon}}
+}
 
 type Model struct {
 	// ID is the file's base name. Home Assistant selects by it.

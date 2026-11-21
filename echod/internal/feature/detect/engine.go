@@ -519,7 +519,9 @@ func (e *Engine) dropFailed() {
 // judge turns one slot's score into a detection, a near miss, or nothing. Held with mu.
 func (e *Engine) judge(n int, s *slot, score float64, now time.Time, source *mic.Source) {
 	cutoff := config.DefaultThreshold
-	if e.Threshold != nil {
+	if s.model.Kind == wake.KindPryon {
+		cutoff = pryonCutoff // Amazon's engine judged the word itself (pryon.go)
+	} else if e.Threshold != nil {
 		cutoff = e.Threshold(n)
 	}
 	// Every score, the held back ones too, for somebody watching on the setup page.

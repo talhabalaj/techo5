@@ -366,7 +366,8 @@ func newDetect() *Detect {
 	ours := wake.Lib().Ours()
 	slog.Info("wake words installed", "count", len(ours),
 		"openwakeword", len(wake.OfKind(ours, wake.KindOpenWakeWord)),
-		"microwakeword", len(wake.OfKind(ours, wake.KindMicroWakeWord)))
+		"microwakeword", len(wake.OfKind(ours, wake.KindMicroWakeWord)),
+		"pryon", len(wake.OfKind(ours, wake.KindPryon)))
 
 	return d
 }
