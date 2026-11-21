@@ -3,6 +3,7 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -446,5 +447,80 @@ func TestTranscriptionModelIsOpenAIsOnly(t *testing.T) {
 		if got := strings.Contains(string(raw), "gpt-4o-mini-transcribe"); got != c.want {
 			t.Errorf("%s: %s", c.provider, raw)
 		}
+	}
+}
+
+// xAI is not sent the microphone until it says it has taken the setup: speech sent before then was lost.
+func TestXAIWaitsUntilSetUp(t *testing.T) {
+	const slow = 300 * time.Millisecond
+	f := &fakeServer{script: func(m map[string]any) []string {
+		if m["type"] != "session.update" {
+			return nil
+		}
+		time.Sleep(slow)
+		return []string{`{"type":"session.created"}`, `{"type":"conversation.created"}`, `{"type":"session.updated"}`}
+	}}
+	addr := f.start(t)
+	start := time.Now()
+	s, err := Dial(context.Background(), Config{Provider: XAI, Endpoint: addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if took := time.Since(start); took < slow {
+		t.Fatalf("Dial returned after %v, before the session was set up", took)
+	}
+	if err := s.Audio(make([]int16, 320)); err != nil {
+		t.Fatal(err)
+	}
+	// A failure while it sets up is the dial's.
+	bad := &fakeServer{script: func(m map[string]any) []string {
+		return []string{`{"type":"error","error":{"message":"invalid key"}}`}
+	}}
+	if _, err := Dial(context.Background(), Config{Provider: XAI, Endpoint: bad.start(t)}); err == nil ||
+		!strings.Contains(err.Error(), "invalid key") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// xAI slow to take the setup is tried again on a new connection, and what it answers there is the session.
+func TestXAISlowSetupTriesAgain(t *testing.T) {
+	was := setupWithin
+	setupWithin = 200 * time.Millisecond
+	defer func() { setupWithin = was }()
+	var mu sync.Mutex
+	updates := 0
+	f := &fakeServer{script: func(m map[string]any) []string {
+		if m["type"] != "session.update" {
+			return nil
+		}
+		mu.Lock()
+		updates++
+		n := updates
+		mu.Unlock()
+		if n == 1 {
+			return []string{`{"type":"session.created"}`} // and never session.updated
+		}
+		return []string{`{"type":"session.created"}`, `{"type":"session.updated"}`}
+	}}
+	s, err := Dial(context.Background(), Config{Provider: XAI, Endpoint: f.start(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if updates != 2 {
+		t.Fatalf("%d connections set up, want 2", updates)
+	}
+
+	// One that never answers gives up after setupTries.
+	never := &fakeServer{script: func(map[string]any) []string { return nil }}
+	start := time.Now()
+	if _, err := Dial(context.Background(), Config{Provider: XAI, Endpoint: never.start(t)}); !errors.Is(err, errSetupSlow) {
+		t.Fatalf("err = %v, want errSetupSlow", err)
+	}
+	if took := time.Since(start); took < setupTries*setupWithin {
+		t.Fatalf("gave up after %v", took)
 	}
 }

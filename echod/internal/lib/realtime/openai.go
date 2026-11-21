@@ -22,6 +22,10 @@ type openAI struct {
 	// flatTurns is xAI's place for turn_detection: at the top of the session, not under audio.input,
 	// where xAI reads nothing (it answered null there).
 	flatTurns bool
+	// waitUpdated has Dial wait for session.updated before the microphone is sent: xAI has taken up to
+	// 6 s to take the setup, and speech sent before then was never heard (the turn ended "nothing said").
+	// What the person says meanwhile is kept by the caller and sent once it is set up.
+	waitUpdated bool
 }
 
 const openAIRate = 24000
@@ -129,8 +133,17 @@ func (o openAI) cancel() []any { return []any{map[string]any{"type": "response.c
 
 func (o openAI) clearInput() []any { return []any{map[string]any{"type": "input_audio_buffer.clear"}} }
 
-func (o openAI) ready([]byte) bool { return true }
-func (o openAI) readyFirst() bool  { return true }
+func (o openAI) ready(msg []byte) bool {
+	if !o.waitUpdated {
+		return true
+	}
+	var e struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(msg, &e) == nil && e.Type == "session.updated"
+}
+
+func (o openAI) readyFirst() bool { return !o.waitUpdated }
 
 // nonFatal are errors that refuse one request and leave the session as it was.
 var nonFatal = map[string]bool{

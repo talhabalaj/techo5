@@ -16,6 +16,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -105,8 +107,8 @@ type codec interface {
 	cancel() []any
 	// clearInput drops what has been sent and not yet taken as speech, nil where there is no such thing.
 	clearInput() []any
-	// ready is whether a message says the session is set up, for a provider that says so (Gemini); a
-	// provider that does not answers true to its first message, or to none (readyFirst).
+	// ready is whether a message says the session is set up, for a provider waited for (Gemini, xAI); a
+	// provider that is not answers true to its first message, or to none (readyFirst).
 	ready(msg []byte) bool
 	readyFirst() bool
 	read(msg []byte, emit func(Event))
@@ -133,13 +135,34 @@ const (
 	writeWithin = 10 * time.Second
 	// dialWithin is how long the connection may take.
 	dialWithin = 15 * time.Second
+	// setupTries is how many connections are tried for one session.
+	setupTries = 3
 )
+
+// setupWithin is how long a provider waited for (xAI) may take to say it has taken the setup before a
+// new connection is tried: it usually answers within 2 s, and twice took more than 12 s, which ran out
+// the turn before anything was heard. A fresh connection answered at once. A variable for the tests.
+var setupWithin = 4 * time.Second
+
+// errSetupSlow is a provider that did not say it was set up within setupWithin.
+var errSetupSlow = errors.New("realtime: the provider did not finish setting up in time")
 
 // ErrNoKey is a provider asked for with no key and no endpoint of its own.
 var ErrNoKey = errors.New("realtime: no key")
 
-// Dial opens a session and sends its setup.
+// Dial opens a session and sends its setup. A provider slow to take the setup is tried again on a new
+// connection, up to setupTries times.
 func Dial(ctx context.Context, c Config) (*Session, error) {
+	for try := 1; ; try++ {
+		s, err := dialOnce(ctx, c)
+		if !errors.Is(err, errSetupSlow) || try >= setupTries || ctx.Err() != nil {
+			return s, err
+		}
+		slog.Warn("realtime: setting up took too long; trying a new connection", "provider", c.Provider, "try", try+1)
+	}
+}
+
+func dialOnce(ctx context.Context, c Config) (*Session, error) {
 	cd, err := codecFor(c.Provider)
 	if err != nil {
 		return nil, err
@@ -167,11 +190,15 @@ func Dial(ctx context.Context, c Config) (*Session, error) {
 	}
 	// A provider that says when it is set up is waited for before anything else is sent.
 	if !cd.readyFirst() {
-		_ = conn.SetReadDeadline(time.Now().Add(dialWithin))
+		_ = conn.SetReadDeadline(time.Now().Add(setupWithin))
 		for {
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
 				_ = conn.Close()
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() && ctx.Err() == nil {
+					return nil, errSetupSlow
+				}
 				return nil, fmt.Errorf("realtime: %s did not finish setting up: %w", c.Provider, scrub(err, c.Key))
 			}
 			if cd.ready(msg) {
@@ -203,7 +230,7 @@ func codecFor(provider string) (codec, error) {
 	case OpenAI:
 		return openAI{base: "wss://api.openai.com/v1/realtime", defaultModel: "gpt-realtime", defaultVoice: "marin", transcribe: "gpt-4o-mini-transcribe"}, nil
 	case XAI:
-		return openAI{base: "wss://api.x.ai/v1/realtime", defaultModel: "grok-voice", defaultVoice: "Ara", flatTurns: true}, nil
+		return openAI{base: "wss://api.x.ai/v1/realtime", defaultModel: "grok-voice", defaultVoice: "Ara", flatTurns: true, waitUpdated: true}, nil
 	case Gemini:
 		return &gemini{heard: new(strings.Builder)}, nil
 	}
