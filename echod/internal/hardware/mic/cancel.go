@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"math"
 	"sync/atomic"
+	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/aec"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/audio"
@@ -57,6 +58,18 @@ type canceller struct {
 	ext    *external
 	engine string
 
+	// want is the engine asked for. When WebRTC's helper dies (it has, mid-song, with no reason in the
+	// log) the built-in filter stands in only until a new helper is up: it once stood in for good, and
+	// the wake word went deaf over music. respawn is that new helper on its way, retryAt when the next
+	// try may start, and backoff how long after that. A helper on its way when setEngine changes the
+	// engine is closed when it arrives rather than used. Reader-only (setEngine runs under the source's
+	// lock, as capture does).
+	want    string
+	respawn chan *external
+	retryAt time.Time
+	backoff time.Duration
+	since   time.Time // when the running helper started, to forgive its crashes once it has run a while
+
 	// ref and mono are reused every frame; decoding into them keeps the audio path free of allocation.
 	ref  []int16
 	mono []int16
@@ -91,22 +104,98 @@ func (c *canceller) setEngine(name string) string {
 		c.ext.Close()
 		c.ext = nil
 	}
+	if ch := c.respawn; ch != nil {
+		// A helper on its way for the engine as it was: closed when it arrives.
+		go func() {
+			if e := <-ch; e != nil {
+				e.Close()
+			}
+		}()
+	}
+	c.respawn = nil
+	c.backoff = 0
+	c.want = name
 	c.engine = "builtin"
 	if name != "webrtc" {
 		return c.engine
 	}
-	e, err := startExternal("--ns", "low")
+	e, err := startHelper(helperArgs...)
 	if err != nil {
 		slog.Warn("webrtc echo cancellation unavailable, using the built-in filter", "err", err)
 		return c.engine
 	}
-	c.ext, c.engine = e, "webrtc"
+	c.ext, c.engine, c.since = e, "webrtc", time.Now()
 	return c.engine
+}
+
+var helperArgs = []string{"--ns", "low"}
+
+// startHelper starts WebRTC's helper; a variable for the tests.
+var startHelper = startExternal
+
+const (
+	// respawnFirst is how soon after a helper dies a new one is started, and respawnMost the longest
+	// wait between tries when they keep dying.
+	respawnFirst = 2 * time.Second
+	respawnMost  = 5 * time.Minute
+	// respawnForgive is how long a helper has to run for its death to start the waits over.
+	respawnForgive = 10 * time.Minute
+)
+
+// revive brings WebRTC's canceller back after its helper died, without holding up capture: a new
+// helper is started on a goroutine of its own and taken up here, on the reader, once it is running.
+func (c *canceller) revive(now time.Time) {
+	if c.want != "webrtc" || c.ext != nil {
+		return
+	}
+	if c.respawn != nil {
+		select {
+		case e := <-c.respawn:
+			c.respawn = nil
+			if e == nil {
+				return // that try failed; the next waits its turn
+			}
+			c.ext, c.engine, c.since = e, "webrtc", now
+			slog.Info("webrtc echo cancellation back after its helper died")
+		default:
+		}
+		return
+	}
+	if now.Before(c.retryAt) {
+		return
+	}
+	ch := make(chan *external, 1)
+	c.respawn = ch
+	go func() {
+		e, err := startHelper(helperArgs...)
+		if err != nil {
+			slog.Warn("webrtc echo cancellation helper could not be started again", "err", err)
+			e = nil
+		}
+		ch <- e
+	}()
+}
+
+// died is the running helper having died at now: the built-in filter stands in, and the next helper
+// starts after a wait that grows while they keep dying.
+func (c *canceller) died(now time.Time) {
+	if now.Sub(c.since) > respawnForgive {
+		c.backoff = 0
+	}
+	switch {
+	case c.backoff == 0:
+		c.backoff = respawnFirst
+	case c.backoff < respawnMost:
+		c.backoff = min(2*c.backoff, respawnMost)
+	}
+	c.retryAt = now.Add(c.backoff)
+	slog.Warn("webrtc echo cancellation down; the built-in filter stands in until it is back", "retry_in", c.backoff)
 }
 
 // process runs one block through whichever engine is on. A helper that has died is dropped for
 // the built-in filter, once, with a log line.
 func (c *canceller) process(mic, ref []int16) ([]int16, float64, error) {
+	now := time.Now()
 	if c.ext != nil {
 		if c.ext.Healthy() {
 			out, err := c.ext.Process(mic, ref)
@@ -118,6 +207,7 @@ func (c *canceller) process(mic, ref []int16) ([]int16, float64, error) {
 		c.ext.Close()
 		c.ext = nil
 		c.engine = "builtin"
+		c.died(now)
 	}
 	out, err := c.filter.Process(mic, ref)
 	if err != nil {
@@ -129,6 +219,7 @@ func (c *canceller) process(mic, ref []int16) ([]int16, float64, error) {
 // apply returns mic, one fixed path (see cancelInput), with the echo removed, or nil when there is
 // nothing playing and the caller should use the mix it already has.
 func (c *canceller) apply(raw []byte, mic []int16) []int16 {
+	c.revive(time.Now())
 	n := len(mic)
 	if cap(c.ref) < n {
 		c.ref = make([]int16, n)
