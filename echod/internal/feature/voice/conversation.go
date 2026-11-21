@@ -110,6 +110,8 @@ const (
 	evUserDone                     // ... and stop, and answers by itself
 	evResponding                   // fluid realtime voice: the provider has begun an answer
 	evHangUp                       // fluid realtime voice: the model called end_conversation
+	evOpened                       // fluid realtime voice: the session is open; what was said meanwhile is sent
+	evEcho                         // fluid realtime voice: what the provider heard was the device's own answer
 )
 
 type event struct {
@@ -165,6 +167,9 @@ type conversation struct {
 	// listening limits that has run through (fluid.go).
 	talking    bool
 	talkLimits int
+	// bargePending is the provider having heard speech over the answer, which goes on until the words
+	// say whether it was somebody (evHeard) or the answer's own echo (evEcho).
+	bargePending bool
 	// answering is the provider having begun an answer since the turn last went to thinking (fluid.go).
 	answering bool
 	vs        *esphome.VoiceSatellite
@@ -1297,6 +1302,7 @@ func (c *conversation) idle(why string, how activity.Ending) {
 	c.closing = false
 	c.talking = false
 	c.talkLimits = 0
+	c.bargePending = false
 	c.answering = false
 
 	if was != phaseIdle {

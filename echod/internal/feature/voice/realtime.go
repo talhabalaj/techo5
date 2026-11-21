@@ -13,6 +13,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/activity"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/llm"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/mcp"
@@ -78,11 +79,14 @@ const (
 	realtimeConversation = 20 * time.Minute
 	// fluidSilence and fluidThreshold are the provider's speech detection in a fluid session: how long a
 	// pause ends a turn, and how loud speech has to be, from 0 to 1.
-	fluidSilence   = 500 * time.Millisecond
+	// A pause of half a second cut people off mid-sentence ("Can you clean the?", "Is the volume for the").
+	fluidSilence   = 1000 * time.Millisecond
 	fluidThreshold = 0.5 // low enough for a request said across the room; the answer itself is not sent (Deafen)
 	// realtimePreroll is the most speech kept while the session opens: what is said meanwhile is sent once
 	// it is open.
 	realtimePreroll = 16000 * 15
+	// prerollPiece is how much of what was kept goes in one message: 100 ms.
+	prerollPiece = 1600
 	// mcpWithin is how long Home Assistant has to answer a tool call.
 	mcpWithin = 15 * time.Second
 
@@ -145,11 +149,14 @@ type rtBackend struct {
 // network, and Stop, which the conversation calls on its own goroutine, needs only mu, and closes the
 // session, which ends any write waiting.
 type rtTurn struct {
-	gen    int
-	send   sync.Mutex
-	sess   rtSession
-	at     time.Time // when the session opened, for the day's count
-	gate   ToolGate  // this turn's lockout, never swapped
+	gen  int
+	send sync.Mutex
+	sess rtSession
+	at   time.Time // when the session opened, for the day's count
+	// gate is the lockout for what the person last said: a fluid conversation is one session of many
+	// things said, and something new said is asking again, so it starts a new one (realtime.Heard).
+	// Only the session's reader goroutine reads or swaps it.
+	gate   ToolGate
 	tools  map[string]mcp.Tool
 	token  string // Home Assistant's, for its tools' calls
 	cap    *time.Timer
@@ -160,6 +167,17 @@ type rtTurn struct {
 	dropping bool
 	// hungUp is the model having ended the conversation: nothing more is asked of it after that call.
 	hungUp bool
+	// said is what the model said lately, for its echo to be known when it comes back (echoOf).
+	said []saidAt
+	// created is an answer begun since the provider last heard somebody stop; dropNext is an echo heard
+	// before the answer to it began, so that answer is dropped when it does.
+	created  bool
+	dropNext bool
+	// playUntil is about when the answer's audio stops sounding (its length, counted from when it came),
+	// and speechAt when the provider last heard speech start: only speech begun while an answer played,
+	// or just after, can be its echo (echoAfter).
+	playUntil time.Time
+	speechAt  time.Time
 }
 
 type rtSession interface {
@@ -343,15 +361,21 @@ func (r *rtBackend) open(gen int) {
 	t.send.Lock()
 	r.turn = t
 	r.mu.Unlock()
-	if len(pre) > 0 {
-		_ = sess.Audio(pre)
+	// In pieces the size of the microphone's own, as if it were coming in now: the provider's detector
+	// heard nothing of 8 s sent as one message.
+	for i := 0; i < len(pre); i += prerollPiece {
+		_ = sess.Audio(pre[i:min(i+prerollPiece, len(pre))])
 	}
 	if ended && !fluid {
 		err := sess.EndOfSpeech()
 		slog.Info("realtime: end of speech sent as it opened", "err", err)
 	}
 	t.send.Unlock()
-	slog.Info("realtime: session open", "provider", rc.Provider, "functions", len(fns), "fluid", fluid)
+	slog.Info("realtime: session open", "provider", rc.Provider, "functions", len(fns), "fluid", fluid,
+		"kept_s", float64(len(pre))/16000)
+	if fluid {
+		r.postFor(t, event{kind: evOpened})
+	}
 	safe.Go("realtime events", func() { r.pump(t) })
 }
 
@@ -445,6 +469,7 @@ func (r *rtBackend) CancelReply() {
 		return
 	}
 	t.dropping = true
+	t.said = keepSpoken(t.said, t.saying.String(), r.now())
 	t.saying.Reset()
 	t.spoke = false
 	r.mu.Unlock()
@@ -522,28 +547,81 @@ func (r *rtBackend) pump(t *rtTurn) {
 		}
 		switch e.Kind {
 		case realtime.SpeechStarted:
+			r.mu.Lock()
+			t.dropNext = false // something new said: its answer is its own
+			t.speechAt = r.now()
+			r.mu.Unlock()
 			r.postFor(t, event{kind: evUserSpeech})
 			continue
 		case realtime.SpeechStopped:
+			r.mu.Lock()
+			t.created = false
+			r.mu.Unlock()
 			r.postFor(t, event{kind: evUserDone})
 			continue
 		case realtime.Responding:
 			r.mu.Lock()
-			t.dropping = false
+			t.created = true
+			drop := t.dropNext
+			t.dropNext = false
+			t.dropping = drop
 			r.mu.Unlock()
+			if drop {
+				// The answer to the device's own words heard back: not given.
+				t.send.Lock()
+				err := t.sess.Cancel()
+				t.send.Unlock()
+				slog.Info("realtime: the answer to its own echo canceled", "err", err)
+				continue
+			}
 			r.postFor(t, event{kind: evResponding})
 			continue
-		case realtime.Audio, realtime.Saying, realtime.Said, realtime.Done, realtime.Interrupt:
+		case realtime.Audio, realtime.Saying, realtime.Said, realtime.Done, realtime.Interrupt, realtime.Call, realtime.Calls:
 			r.mu.Lock()
 			dropping := t.dropping
 			r.mu.Unlock()
 			if dropping {
+				if e.Kind == realtime.Call {
+					// Not run: an echo's answer must not act (it hung up once, on "All the lights are off.").
+					// Answered all the same, so the model is not left waiting on it.
+					slog.Info("realtime: a call in a dropped answer not run", "name", e.Name)
+					t.send.Lock()
+					_ = t.sess.ToolResult(e.CallID, e.Name, "not done: what was heard was your own answer coming back through the speaker, not the person")
+					t.send.Unlock()
+				}
 				continue
 			}
 		}
 		switch e.Kind {
 		case realtime.Heard:
 			slog.Info("realtime: heard", "text", activity.Said(e.Text))
+			r.mu.Lock()
+			duringAnswer := !t.speechAt.IsZero() && !t.speechAt.After(t.playUntil.Add(echoAfter))
+			echo := duringAnswer && echoOf(e.Text, t.said, r.now())
+			cancelNow := echo && t.created
+			if echo {
+				// Its answer, under way or still to come, is dropped: as Responding does.
+				t.dropping = true
+				t.dropNext = !t.created
+			}
+			r.mu.Unlock()
+			if echo {
+				slog.Info("realtime: that was its own answer coming back; not taken as said")
+				if cancelNow {
+					t.send.Lock()
+					err := t.sess.Cancel()
+					t.send.Unlock()
+					slog.Info("realtime: the answer to its own echo canceled", "err", err)
+				}
+				r.postFor(t, event{kind: evEcho})
+				continue
+			}
+			// The person has said something new: that is them asking again, which a lockout tells the model
+			// to have them do. Without this a fluid conversation that read the web once refused every
+			// change for the rest of it ("play music" after a search: refused, and refused again).
+			if t.gate != nil && newGate != nil && strings.TrimSpace(e.Text) != "" {
+				t.gate = newGate()
+			}
 			r.postFor(t, event{kind: evHeard, text: strings.TrimSpace(e.Text)})
 		case realtime.Saying:
 			r.mu.Lock()
@@ -562,6 +640,10 @@ func (r *rtBackend) pump(t *rtTurn) {
 			}
 			r.mu.Lock()
 			t.spoke = true
+			if now := r.now(); t.playUntil.Before(now) {
+				t.playUntil = now
+			}
+			t.playUntil = t.playUntil.Add(time.Duration(len(pcm)) * time.Second / time.Duration(speaker.VoiceRate))
 			r.mu.Unlock()
 			r.postFor(t, event{kind: evStreamAudio, audio: out})
 		case realtime.Call:
@@ -604,6 +686,7 @@ func (r *rtBackend) pump(t *rtTurn) {
 func (r *rtBackend) finish(t *rtTurn) {
 	r.mu.Lock()
 	said := strings.TrimSpace(t.saying.String())
+	t.said = keepSpoken(t.said, said, r.now())
 	t.saying.Reset()
 	spoke := t.spoke
 	t.spoke = false

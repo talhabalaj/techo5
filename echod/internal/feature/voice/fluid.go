@@ -69,7 +69,34 @@ func (c *conversation) fluidEvent(e event) bool {
 				slog.Info("fluid: speech at the start of the answer, taken for its echo", "after", since.Round(time.Millisecond))
 				return true
 			}
-			c.bargeIn()
+			// The canceller leaves enough of the answer for the provider to hear it as somebody talking: it
+			// stopped its own answers, and answered their words. The answer goes on until what was heard is
+			// known (evHeard stops it; evEcho, the answer itself, does not).
+			if !c.bargePending {
+				slog.Info("fluid: talking over the answer? waiting for what was said", "slot", c.slot+1, "after", time.Since(c.replyAt).Round(time.Millisecond))
+			}
+			c.bargePending = true
+		}
+		return true
+
+	case evHeard:
+		// Somebody really did talk over the answer: it stops now, and their words are answered. They have
+		// already stopped (the transcript follows the end of speech), so it is thinking, not listening.
+		if c.bargePending && c.phase == phaseReplying && e.text != "" {
+			c.bargePending = false
+			c.bargeIn(false)
+			c.fluidThink()
+		}
+		return false // and heard the usual way
+
+	case evEcho:
+		// The provider heard the device's own answer: not somebody talking. The answer, if it is still
+		// playing, goes on; a turn waiting on an answer to it goes back to listening.
+		c.bargePending = false
+		c.talking = false
+		if c.phase == phaseThinking {
+			c.fluidListen(true)
+			c.followUps-- // nothing was answered: not a follow-up
 		}
 		return true
 
@@ -90,6 +117,14 @@ func (c *conversation) fluidEvent(e event) bool {
 		}
 		c.clearPending()
 		c.idle("the assistant hung up", activity.Answered)
+		return true
+
+	case evOpened:
+		// The time to speak in counts from when the provider can hear it: the session has taken up to 8 s
+		// to open, and a window counted from the wake word ran out on a request it had only just been sent.
+		if c.phase == phaseListening && !c.talking {
+			c.arm(wakeword.MaxListen(c.slot))
+		}
 		return true
 
 	case evUserDone:
@@ -176,6 +211,7 @@ func (c *conversation) echoSafe() bool {
 // open the provider hears the pulse as somebody talking, which kept a turn alive with nobody there. It waits
 // answerWait for an answer to begin, and the slot's limit once one has.
 func (c *conversation) fluidThink() {
+	c.bargePending = false
 	c.enter(phaseThinking)
 	c.answering = false
 	c.arm(answerWait)
@@ -185,6 +221,7 @@ func (c *conversation) fluidThink() {
 // fluidListen goes back to listening in the same turn, the microphone still open. After an answer it
 // listens for the slot's follow-up time; otherwise for as long as a request may take.
 func (c *conversation) fluidListen(afterReply bool) {
+	c.bargePending = false
 	c.enter(phaseListening)
 	c.reply = reply{}
 	c.player.Sounding(false)
@@ -208,12 +245,17 @@ func (c *conversation) fluidListen(afterReply bool) {
 	c.arm(wakeword.MaxListen(c.slot))
 }
 
-// bargeIn stops the answer being spoken because somebody talked over it, and listens to them.
-func (c *conversation) bargeIn() {
+// bargeIn stops the answer being spoken because somebody talked over it. listen: and listens to them,
+// what is still to come of the answer dropped. Without, the provider has already heard them out, and the
+// answer coming next is the one to them: only the sound stops (the provider stopped its answer itself).
+func (c *conversation) bargeIn(listen bool) {
 	slog.Info("fluid: talked over the answer; stopping it", "slot", c.slot+1, "after", time.Since(c.replyAt).Round(time.Millisecond))
+	c.sound.Silence()
+	if !listen {
+		return
+	}
 	if rt, ok := c.be.(*rtBackend); ok {
 		rt.CancelReply()
 	}
-	c.sound.Silence()
 	c.fluidListen(false)
 }

@@ -24,6 +24,7 @@ type fakeSession struct {
 	ended   int
 	goOns   int
 	cleared int
+	cancels int
 	results []string
 	closed  bool
 	events  chan realtime.Event
@@ -50,7 +51,7 @@ func (s *fakeSession) ToolResult(id, name, out string) error {
 	return nil
 }
 func (s *fakeSession) Continue() error               { s.mu.Lock(); s.goOns++; s.mu.Unlock(); return nil }
-func (s *fakeSession) Cancel() error                 { return nil }
+func (s *fakeSession) Cancel() error                 { s.mu.Lock(); s.cancels++; s.mu.Unlock(); return nil }
 func (s *fakeSession) ClearInput() error             { s.mu.Lock(); s.cleared++; s.mu.Unlock(); return nil }
 func (s *fakeSession) Events() <-chan realtime.Event { return s.events }
 func (s *fakeSession) Close() error {
@@ -383,6 +384,34 @@ func TestRealtimeCallsAreHeldToTheLockout(t *testing.T) {
 	}
 }
 
+// Something new said is the person asking again: the lockout a search left starts over, so "play music"
+// after a search runs once asked again, as the refusal tells the model to have them do.
+func TestRealtimeLockoutStartsOverWhenSpokenTo(t *testing.T) {
+	g := newRTRig(t)
+	newGate = func() ToolGate { return &fakeGate{} }
+	_ = g.r.Start("")
+	s := g.waitDial(t)
+	call := func(name string) {
+		s.events <- realtime.Event{Kind: realtime.Call, CallID: "c", Name: name, Args: `{}`}
+	}
+	call("web_search")
+	call("HassTurnOn")                                          // refused: the turn has read the web
+	s.events <- realtime.Event{Kind: realtime.Heard, Text: " "} // nothing said: still locked
+	call("HassTurnOn")
+	s.events <- realtime.Event{Kind: realtime.Heard, Text: "play it then"}
+	call("HassTurnOn")
+	waitUntilT(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.results) == 4 })
+	s.mu.Lock()
+	results := append([]string(nil), s.results...)
+	s.mu.Unlock()
+	want := []string{"web_search=ran web_search", "HassTurnOn=refused", "HassTurnOn=refused", "HassTurnOn=done HassTurnOn"}
+	for i := range want {
+		if results[i] != want[i] {
+			t.Fatalf("%v, want %v", results, want)
+		}
+	}
+}
+
 // The day's minutes: none left, not ready; a few left, the turn ends when they run out.
 func TestRealtimeDailyCap(t *testing.T) {
 	g := newRTRig(t)
@@ -580,4 +609,93 @@ func TestAStartForAStoppedTurnOpensNothing(t *testing.T) {
 	// The next turn's start opens one.
 	_ = g.r.startFrom(g.r.generation())
 	g.waitDial(t)
+}
+
+// Its own answer heard back is not taken as said: the answer to it is canceled, plays nothing, and its
+// calls do not run (one hung up on "All the lights are off."). Somebody's words after it are answered.
+func TestRealtimeEchoNotAnswered(t *testing.T) {
+	g := newRTRig(t)
+	newGate = func() ToolGate { return &fakeGate{} }
+	_ = g.r.Start("")
+	s := g.waitDial(t)
+	pcm := make([]int16, 480)
+	s.events <- realtime.Event{Kind: realtime.Responding}
+	s.events <- realtime.Event{Kind: realtime.Audio, PCM: pcm, Rate: 24000}
+	s.events <- realtime.Event{Kind: realtime.Said, Text: "All the lights are off."}
+	s.events <- realtime.Event{Kind: realtime.Done}
+	g.waitPosted(t, evRunEnd)
+
+	// The echo, transcribed before the answer to it begins (as xAI sends them).
+	s.events <- realtime.Event{Kind: realtime.SpeechStarted}
+	s.events <- realtime.Event{Kind: realtime.SpeechStopped}
+	s.events <- realtime.Event{Kind: realtime.Heard, Text: "All the lights are off."}
+	s.events <- realtime.Event{Kind: realtime.Responding}
+	s.events <- realtime.Event{Kind: realtime.Audio, PCM: pcm, Rate: 24000}
+	s.events <- realtime.Event{Kind: realtime.Call, CallID: "c1", Name: hangUpTool, Args: `{}`}
+	s.events <- realtime.Event{Kind: realtime.Calls}
+	g.waitPosted(t, evEcho)
+
+	// Then somebody.
+	s.events <- realtime.Event{Kind: realtime.SpeechStarted}
+	s.events <- realtime.Event{Kind: realtime.SpeechStopped}
+	s.events <- realtime.Event{Kind: realtime.Heard, Text: "play some music"}
+	s.events <- realtime.Event{Kind: realtime.Responding}
+	s.events <- realtime.Event{Kind: realtime.Audio, PCM: pcm, Rate: 24000}
+	waitUntilT(t, func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		n := 0
+		for _, e := range g.posted {
+			if e.kind == evStreamAudio {
+				n++
+			}
+		}
+		return n == 2
+	})
+
+	g.mu.Lock()
+	var heard []string
+	var hungUp, audio int
+	for _, e := range g.posted {
+		switch e.kind {
+		case evHeard:
+			heard = append(heard, e.text)
+		case evHangUp:
+			hungUp++
+		case evStreamAudio:
+			audio++
+		}
+	}
+	g.mu.Unlock()
+	s.mu.Lock()
+	cancels, goOns, results := s.cancels, s.goOns, append([]string(nil), s.results...)
+	s.mu.Unlock()
+	if len(heard) != 1 || heard[0] != "play some music" {
+		t.Fatalf("heard %q, want only the person", heard)
+	}
+	if hungUp != 0 || audio != 2 || cancels != 1 || goOns != 0 {
+		t.Fatalf("hung up %d, audio %d, cancels %d, go-ons %d: the echo was answered", hungUp, audio, cancels, goOns)
+	}
+	if len(results) != 1 || !strings.HasPrefix(results[0], hangUpTool+"=not done") {
+		t.Fatalf("call results %v, want the hang-up not run", results)
+	}
+}
+
+// Somebody repeating the answer's words well after it played is them, not its echo.
+func TestRealtimeLaterRepeatIsNotEcho(t *testing.T) {
+	g := newRTRig(t)
+	now := time.Now()
+	g.r.now = func() time.Time { return now }
+	_ = g.r.Start("")
+	s := g.waitDial(t)
+	s.events <- realtime.Event{Kind: realtime.Responding}
+	s.events <- realtime.Event{Kind: realtime.Audio, PCM: make([]int16, 480), Rate: 24000}
+	s.events <- realtime.Event{Kind: realtime.Said, Text: "All the lights are off."}
+	s.events <- realtime.Event{Kind: realtime.Done}
+	g.waitPosted(t, evRunEnd)
+	now = now.Add(10 * time.Second)
+	s.events <- realtime.Event{Kind: realtime.SpeechStarted}
+	s.events <- realtime.Event{Kind: realtime.SpeechStopped}
+	s.events <- realtime.Event{Kind: realtime.Heard, Text: "all the lights are off"}
+	g.waitPosted(t, evHeard)
 }

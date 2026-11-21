@@ -28,6 +28,8 @@ func TestFluidSession(t *testing.T) {
 	if !dialed.ServerTurns || dialed.Silence != fluidSilence || dialed.Threshold != fluidThreshold {
 		t.Fatalf("dialed %+v, want the provider taking turns", dialed)
 	}
+	// The conversation hears that it is open, to count the time to speak in from then.
+	g.waitPosted(t, evOpened)
 	_ = g.r.Audio(frame(160))
 	_ = g.r.End()
 	time.Sleep(20 * time.Millisecond)
@@ -121,13 +123,14 @@ func TestFluidConversation(t *testing.T) {
 	bargeIn = true
 	t.Cleanup(func() { bargeIn = was })
 	c := fluidTurn(t)
-	step := func(kind eventKind, want phase) {
+	stepSaid := func(kind eventKind, text string, want phase) {
 		t.Helper()
-		c.handle(event{kind: kind, audio: make([]byte, 64)})
+		c.handle(event{kind: kind, text: text, audio: make([]byte, 64)})
 		if c.phase != want {
 			t.Fatalf("after event %d: %s, want %s", kind, c.phase, want)
 		}
 	}
+	step := func(kind eventKind, want phase) { t.Helper(); stepSaid(kind, "", want) }
 	step(evUserSpeech, phaseListening)
 	step(evUserDone, phaseThinking)
 	// No thinking sound with the microphone open: the provider hears it as somebody talking.
@@ -138,9 +141,19 @@ func TestFluidConversation(t *testing.T) {
 	// Speech as the answer starts is its own echo.
 	step(evUserSpeech, phaseReplying)
 	c.replyAt = time.Now().Add(-time.Second)
+	// Speech over the answer waits for its words: the answer's own, heard back, leave it playing.
+	step(evUserSpeech, phaseReplying)
+	step(evUserDone, phaseReplying)
+	step(evEcho, phaseReplying)
+	// Somebody's stop it, and they are answered.
+	step(evUserSpeech, phaseReplying)
+	step(evUserDone, phaseReplying)
+	stepSaid(evHeard, "wait, stop", phaseThinking)
+	step(evRunEnd, phaseListening)
+	// An echo heard while waiting on an answer goes back to listening.
 	step(evUserSpeech, phaseListening)
 	step(evUserDone, phaseThinking)
-	step(evRunEnd, phaseListening)
+	step(evEcho, phaseListening)
 	// Still talking at the limit is not cut off.
 	step(evUserSpeech, phaseListening)
 	step(evTimeout, phaseListening)
