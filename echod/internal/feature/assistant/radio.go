@@ -154,6 +154,7 @@ func findRadio(q, by string) ([]radiobrowser.Station, error) {
 	if err != nil && len(ss) == 0 {
 		return nil, fmt.Errorf("the radio directory did not answer")
 	}
+	ss = withoutBlocked(ss)
 	found.Lock()
 	found.list, found.by = ss, by
 	found.Unlock()
@@ -219,7 +220,13 @@ func playRadio(name string) (string, error) {
 	}
 	// The device's own lists first: what it already plays, the way its radio page plays it. One it
 	// plays itself is checked; one Home Assistant plays is its to report.
+	if isBlocked(name, "") {
+		return "", fmt.Errorf("%s", blockedAnswer)
+	}
 	if s, ok := station(name); ok {
+		if url, _ := home.Get().StreamOf(s); isBlocked(s, url) {
+			return "", fmt.Errorf("%s", blockedAnswer)
+		}
 		if url, direct := home.Get().StreamOf(s); direct {
 			if err := home.Get().PlayStreamChecked(s, url, playCheck); err != nil {
 				return "", fmt.Errorf("%s did not play: %v", s, err)
@@ -300,6 +307,9 @@ const radioPatience = 35 * time.Second
 // playStation plays one directory stream: an MP3 one on the device itself, which decodes it; any other
 // through the music library, which converts it, where there is one.
 func playStation(t radiobrowser.Station) error {
+	if isBlocked(t.Name, t.URL) {
+		return fmt.Errorf("%s", blockedAnswer)
+	}
 	if strings.EqualFold(t.Codec, "MP3") {
 		return home.Get().PlayStreamChecked(t.Name, t.URL, playCheck)
 	}
