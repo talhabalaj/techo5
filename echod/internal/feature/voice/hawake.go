@@ -1087,6 +1087,10 @@ func (c *conversation) watchAudio(ctx context.Context, pre []int16, frames <-cha
 		for _, s := range samples {
 			buf = append(buf, byte(s), byte(s>>8))
 		}
+		if len(c.out) >= watchDepth {
+			c.audioDropped.Add(1)
+			return
+		}
 		c.sendAudio(c.ha, buf)
 	}
 	for len(pre) > 0 {

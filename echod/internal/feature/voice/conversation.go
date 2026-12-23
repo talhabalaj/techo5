@@ -558,7 +558,7 @@ func newConversation(vs *esphome.VoiceSatellite) *conversation {
 		leds:    led.Get(),
 		log:     activity.Get(),
 		events:  make(chan event, 128),
-		out:     make(chan func() error, outDepth),
+		out:     make(chan func() error, outDepth+controlRoom),
 		now:     time.Now,
 	}
 	c.ha = ha{vs: vs, watch: c.startWatch, startWake: c.startWithWake, send: c.sendChannels}
@@ -583,8 +583,17 @@ func newConversation(vs *esphome.VoiceSatellite) *conversation {
 	return c
 }
 
-// outDepth is how far behind Home Assistant may fall before audio is dropped, in frames of 20ms.
-const outDepth = 64
+// How far behind Home Assistant may fall before audio is dropped, in frames of 20ms. A turn's audio is one
+// request, and speech-to-text needs all of it however late, so it waits out a slow link: outDepth is 20 s,
+// longer than a turn listens. A wake word watch goes on all day and is worth nothing late (watchDepth).
+//
+// controlRoom is kept over the audio for the messages that open and close a turn. With the queue full of
+// audio the end of it was dropped, and Home Assistant listened on until the turn timed out.
+const (
+	outDepth    = 1000
+	watchDepth  = 64
+	controlRoom = 64
+)
 
 // send queues a message rather than writing it. Ordering is why there is one queue and not a
 // goroutine each: Start, the audio, End and Stop only mean anything in that order.
@@ -596,9 +605,13 @@ func (c *conversation) send(what string, fn func() error) {
 	}
 }
 
-// sendAudio queues a frame or drops it. Audio held back until a stalled link recovers is audio
-// nobody wants by then, and the frame is copied because the caller reuses it.
+// sendAudio queues a frame, or drops it once outDepth messages wait, which leaves room for the turn's end.
+// The frame is copied because the caller reuses it.
 func (c *conversation) sendAudio(be backend, b []byte) {
+	if len(c.out) >= outDepth {
+		c.audioDropped.Add(1)
+		return
+	}
 	frame := append([]byte(nil), b...)
 	select {
 	case c.out <- func() error { return be.Audio(frame) }:
@@ -647,9 +660,16 @@ func (c *conversation) sendPieces(ctx context.Context, size, wakeBytes int, piec
 			return true
 		}
 		n := min(size-at, 2*confirmChunk)
+		// At outDepth what is left is controlRoom, not the history's: look again shortly.
+		out, again := c.out, (<-chan time.Time)(nil)
+		if len(c.out) >= outDepth {
+			out, again = nil, time.After(5*time.Millisecond)
+		}
 		select {
-		case c.out <- piece(at, at+n):
+		case out <- piece(at, at+n):
 			at += n
+			continue
+		case <-again:
 			continue
 		case <-ctx.Done():
 			if wakeBytes > 0 {

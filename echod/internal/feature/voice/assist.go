@@ -93,6 +93,10 @@ func (c *conversation) sendChannels(data, data2 []byte) error {
 
 // sendAudio2 is sendAudio for a frame on both channels: leveled is channel 0 and heard channel 1.
 func (c *conversation) sendAudio2(h ha, leveled, heard []byte) {
+	if len(c.out) >= outDepth {
+		c.audioDropped.Add(1)
+		return
+	}
 	l, r := append([]byte(nil), leveled...), append([]byte(nil), heard...)
 	select {
 	case c.out <- func() error { return h.Audio2(l, r) }:

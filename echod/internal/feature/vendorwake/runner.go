@@ -385,7 +385,10 @@ var spawn = func(ctx context.Context, store string, sets []WordSet) (helper, err
 		ExtraManifests: manifests[1:],
 		UID:            sandbox.DefaultUID,
 		GID:            sandbox.DefaultGID,
-		Logger:         slog.Default().With("engine", "vendor"),
+		// The Alexa model lowers its threshold (0.923 to 0.864) while audio plays, as stock Fire OS told
+		// it. The helper gets it once, at its start, so it is on in a quiet room too.
+		Properties: []string{"AudioPlayerState=1"},
+		Logger:     slog.Default().With("engine", "vendor"),
 	})
 }
 
