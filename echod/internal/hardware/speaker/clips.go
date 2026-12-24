@@ -8,9 +8,12 @@ import (
 	"io/fs"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
@@ -43,6 +46,9 @@ type Clip struct {
 	file string
 	most int  // the most samples an owner's recording may hold; 0 is longestOwn
 	made bool // made in code (Synth): no file of its own or of the owner's, its samples are all there is
+
+	// pick is which of the owner's recordings plays, where there are several (Pick); nil is ownPath.
+	pick atomic.Pointer[string]
 
 	// Everything below is guarded by mu, and is what load last read.
 	mu      sync.Mutex
@@ -109,13 +115,38 @@ func (c *Clip) limit() int {
 
 func (c *Clip) ownPath() string { return filepath.Join(SoundsDir, c.file+".wav") }
 
+// Pick chooses at random which of the owner's recordings plays next: the clip's own file, or any beside
+// it with a dash and more in its name (wake_word_triggered-2.wav), never the same one twice in a row.
+// The others count only while the clip's own file is there, so taking that away on the setup page still
+// brings the stock sound back. The choice stands until the next Pick, so what is asked about the sound
+// as it plays (LoudMs) is about the one that plays.
+func (c *Clip) Pick() {
+	own := c.ownPath()
+	more, _ := filepath.Glob(filepath.Join(SoundsDir, c.file+"-*.wav"))
+	if _, err := os.Stat(own); err != nil || len(more) == 0 {
+		c.pick.Store(nil)
+		return
+	}
+	all := append(more, own)
+	if last := c.pick.Load(); last != nil {
+		all = slices.DeleteFunc(all, func(p string) bool { return p == *last })
+	}
+	c.pick.Store(&all[rand.IntN(len(all))])
+}
+
 // ownRecording is the owner's file for this clip as it stands now, the zero value where there is none.
 func (c *Clip) ownRecording() recording {
-	info, err := os.Stat(c.ownPath())
+	path := c.ownPath()
+	info, err := os.Stat(path)
+	if p := c.pick.Load(); err == nil && p != nil {
+		if picked, perr := os.Stat(*p); perr == nil {
+			path, info = *p, picked
+		}
+	}
 	if err != nil {
 		return recording{}
 	}
-	r := recording{path: c.ownPath(), mtime: info.ModTime().UnixNano(), size: info.Size()}
+	r := recording{path: path, mtime: info.ModTime().UnixNano(), size: info.Size()}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		r.ino, r.ctime = st.Ino, st.Ctim.Nano()
 	}

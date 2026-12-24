@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2933,6 +2934,14 @@ func (c *conversation) pumpAudioChime(ctx context.Context, be backend, slot int,
 		}
 		ep.Hold(true)
 	}
+	// own keeps back the first of the live audio until a wake sound of the owner's own is over, and takes
+	// it out where the canceller did not (ownvoice.go).
+	var own *ownVoice
+	if watching && !early && !heldChime {
+		if own = newOwnVoice(wakeword.OwnSound(slot, followUp)); own != nil {
+			deafUntil = time.Time{} // until what was kept back has been fed
+		}
+	}
 	var said saidCheck
 	heardOut := func() {
 		watching = false
@@ -3154,24 +3163,40 @@ func (c *conversation) pumpAudioChime(ctx context.Context, be backend, slot int,
 				}
 			}
 
-			buf = buf[:0]
-			for _, s := range frame {
-				buf = append(buf, byte(s), byte(s>>8))
-				peak = max(peak, int(s), -int(s))
-				energy += float64(s) * float64(s)
-				samples++
+			settled := false
+			if own != nil {
+				kept, done := own.keep(frame)
+				if !done {
+					continue
+				}
+				frame, own, settled = kept, nil, true
 			}
-			recording.Get().Frame(buf)
 
-			if lv != nil {
-				leveled = append(leveled[:0], frame...)
-				lv.Process(leveled)
-				lbuf = encode(lbuf[:0], leveled)
-				c.sendAudio2(be.(ha), lbuf, buf)
-			} else {
-				c.sendAudio(be, buf)
+			// What was kept back goes in pieces: one message to Home Assistant holds two seconds at most,
+			// one where it is sent leveled as well.
+			for piece := range slices.Chunk(frame, 10*mic.FrameSamples) {
+				buf = buf[:0]
+				for _, s := range piece {
+					buf = append(buf, byte(s), byte(s>>8))
+					peak = max(peak, int(s), -int(s))
+					energy += float64(s) * float64(s)
+					samples++
+				}
+				recording.Get().Frame(buf)
+
+				if lv != nil {
+					leveled = append(leveled[:0], piece...)
+					lv.Process(leveled)
+					lbuf = encode(lbuf[:0], leveled)
+					c.sendAudio2(be.(ha), lbuf, buf)
+				} else {
+					c.sendAudio(be, buf)
+				}
+				see(piece)
 			}
-			see(frame)
+			if settled && watching {
+				heardOut()
+			}
 		}
 	}
 }

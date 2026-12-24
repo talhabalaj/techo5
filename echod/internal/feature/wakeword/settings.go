@@ -34,6 +34,7 @@ func toneFor(slot int, followUp bool) config.Tone {
 // Chime sounds a detection in whatever the slot is set to.
 func Chime(slot int, followUp bool) {
 	if Tones(slot, followUp) {
+		speaker.ClipWake.Pick()
 		speaker.Sound().Chime(speaker.WakeTone(toneFor(slot, followUp)))
 	}
 }
@@ -56,6 +57,15 @@ func RingEffectsNone(c config.Config) bool { return c.RingEffectsNone(Slots) }
 // instead, which is what carries somebody running straight on into their request.
 func Tones(slot int, followUp bool) bool {
 	return toneFor(slot, followUp) != config.ToneNone && !config.Quiet()
+}
+
+// OwnSound is the recording of the owner's own the slot's sound last played, nil where it is one of the
+// device's sounds or none.
+func OwnSound(slot int, followUp bool) []int16 {
+	if !Tones(slot, followUp) || toneFor(slot, followUp) != config.ToneHA {
+		return nil
+	}
+	return speaker.ClipWake.OwnSamples()
 }
 
 // ChimeLength is how long that sound is loud: what a turn waits out before it sends the microphone.

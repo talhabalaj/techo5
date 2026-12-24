@@ -258,3 +258,40 @@ func TestExtensibleWAVE(t *testing.T) {
 		t.Error("extensible float taken")
 	}
 }
+
+// With several recordings beside a sound's own, each plays in turn at random, never twice in a row, and
+// at its own length; without the sound's own file none of them does.
+func TestPickTakesTurnsAmongRecordings(t *testing.T) {
+	dir := ownSounds(t)
+	c := &Clip{file: "wake_word_triggered"}
+	stock := c.Ms()
+	writeWAV(t, filepath.Join(dir, "wake_word_triggered-2.wav"), Rate, 1, 200)
+	writeWAV(t, filepath.Join(dir, "wake_word_triggered-3.wav"), Rate, 1, 300)
+	if c.Pick(); c.Ms() != stock {
+		t.Fatalf("without its own file it lasts %d ms, want the stock %d", c.Ms(), stock)
+	}
+	own := filepath.Join(dir, "wake_word_triggered.wav")
+	writeWAV(t, own, Rate, 1, 100)
+	heard, last := map[int]int{}, 0
+	for range 200 {
+		c.Pick()
+		ms := c.LoudMs()
+		if ms == last {
+			t.Fatalf("%d ms played twice in a row", ms)
+		}
+		if n := len(tone(c.Note(), toneLevel)); n != Rate*ms/1000*Channels {
+			t.Fatalf("rendered %d samples for %d ms", n, ms)
+		}
+		heard[ms]++
+		last = ms
+	}
+	if len(heard) != 3 || heard[100] == 0 || heard[200] == 0 || heard[300] == 0 {
+		t.Errorf("heard %v, want all three", heard)
+	}
+	if err := os.Remove(own); err != nil {
+		t.Fatal(err)
+	}
+	if c.Ms() != stock || c.Own() {
+		t.Errorf("with its own file gone it lasts %d ms, want the stock %d", c.Ms(), stock)
+	}
+}
